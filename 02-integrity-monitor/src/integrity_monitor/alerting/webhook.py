@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import requests
 
-from integrity_monitor.alerting.base import Alert, Alerter, DeduplicationCache
+from integrity_monitor.alerting.base import (
+    Alert,
+    AlertDeliveryError,
+    Alerter,
+    DeduplicationCache,
+)
 
 
 class WebhookAlerter(Alerter):
@@ -34,9 +40,19 @@ class WebhookAlerter(Alerter):
         self.timeout_seconds = timeout_seconds
 
     def _send(self, alert: Alert) -> None:
-        payload = self._payload(alert)
-        response = requests.post(self.url, json=payload, timeout=self.timeout_seconds)
-        response.raise_for_status()
+        # Alert details can hold paths, timestamps, and other values that plain
+        # JSON cannot encode. Render them as text, as the file backend does,
+        # instead of failing the delivery.
+        payload = json.loads(json.dumps(self._payload(alert), default=str))
+        try:
+            response = requests.post(self.url, json=payload, timeout=self.timeout_seconds)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            # The exception text usually embeds the webhook URL, which is a
+            # secret for Slack and Discord. Report only the failure type.
+            status = getattr(exc.response, "status_code", None)
+            detail = type(exc).__name__ if status is None else f"HTTP {status}"
+            raise AlertDeliveryError(f"Webhook delivery failed ({detail})") from exc
 
     def _payload(self, alert: Alert) -> dict[str, Any]:
         text = f"[{alert.severity.upper()}] {alert.title}: {alert.description}"
