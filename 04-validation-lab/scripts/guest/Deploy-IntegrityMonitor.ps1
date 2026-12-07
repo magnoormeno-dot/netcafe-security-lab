@@ -1,32 +1,32 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  接缝②:把主仓 02-integrity-monitor(CafeSec 完整性监控)部署进靶场 Windows VM,
-  建立 billing 路径基线并扫描 —— 用真实 Sysmon/事件日志替代其合成 fixtures。
+  Seam 2: deploys the main repo's 02-integrity-monitor (the CafeSec integrity monitor) into a lab Windows VM,
+  builds a baseline of the billing path and scans it, using real Sysmon/event logs in place of its synthetic fixtures.
 .DESCRIPTION
-  在靶场 Windows 客户机内运行。它创建独立 venv、可编辑安装该工具(含 windows 额外依赖),
-  生成 HMAC 签名密钥与基线,然后对一个 billing 风格的路径扫描。
-  入口用 `python -m integrity_monitor`(包内置 __main__),不依赖 Scripts 目录是否在 PATH。
+  Run inside a lab Windows client. It creates its own venv, installs the tool in editable mode (with the windows extras),
+  generates an HMAC signing key and a baseline, then scans a billing-style path.
+  The entry point is `python -m integrity_monitor` (the package ships __main__), so it works whether or not the Scripts directory is on PATH.
 
-  两阶段说明:pip 依赖(blake3/click/psutil/pyyaml/requests/pywin32/python-evtx)需要联网,
-  请在【阶段一(临时联网)】部署;或用 -WheelDir 指定离线 wheel 目录做断网安装。
-  本工具是保守的防御监控:只读取/哈希/比对,不修改/绕过/篡改任何 billing 软件。
+  Two phases: the pip dependencies (blake3/click/psutil/pyyaml/requests/pywin32/python-evtx) need the network,
+  so deploy during [phase one (temporarily online)], or install offline with -WheelDir pointing at a wheel directory.
+  The tool is a conservative defensive monitor: it only reads, hashes, and compares; it never modifies, bypasses, or tampers with any billing software.
 
 .PARAMETER SourceDir
-  02-integrity-monitor 源码目录。默认取 lab.psd1 的 Repo.IntegrityMonitor;
-  在 VM 内通常先把该文件夹用 Copy-VMFile/ISO 拷进来,再用 -SourceDir 指向它。
+  Source directory of 02-integrity-monitor. Defaults to Repo.IntegrityMonitor in lab.psd1;
+  inside a VM you usually copy that folder in first with Copy-VMFile/ISO, then point -SourceDir at it.
 .PARAMETER BillingPath
-  要建立基线/扫描的 billing 风格路径,默认 C:\CafeBilling。
+  Billing-style path to baseline and scan, default C:\CafeBilling.
 .PARAMETER WorkDir
-  venv、基线、密钥的工作目录,默认 C:\CafeSec\integrity。
+  Working directory for the venv, baseline, and key, default C:\CafeSec\integrity.
 .PARAMETER WheelDir
-  (可选)离线 wheel 目录;给了则用 --no-index --find-links 断网安装。
+  (Optional) Offline wheel directory; if given, installs offline with --no-index --find-links.
 .PARAMETER InstallOnly
-  只安装,不建基线/扫描。
+  Install only; no baseline or scan.
 .EXAMPLE
   .\Deploy-IntegrityMonitor.ps1 -SourceDir C:\CafeSec\02-integrity-monitor -BillingPath C:\CafeBilling
 .NOTES
-  建议管理员运行(读取受保护路径/事件日志)。Python 3.10+ 需已安装(见 docs\downloads.md)。
+  Run as administrator if possible (reads protected paths / event logs). Python 3.10+ must be installed (see docs\downloads.md).
 #>
 [CmdletBinding()]
 param(
@@ -47,68 +47,68 @@ if (-not $SourceDir) {
     $SourceDir = if ($rp) { $rp.ProviderPath } else { $cand }
 }
 
-Write-Step "部署完整性监控 (02-integrity-monitor)"
+Write-Step "Deploying the integrity monitor (02-integrity-monitor)"
 if (-not (Test-Path (Join-Path $SourceDir 'pyproject.toml'))) {
-    Write-Fail "在 $SourceDir 未找到 pyproject.toml。请把 02-integrity-monitor 文件夹拷进本机并用 -SourceDir 指向它。"
+    Write-Fail "No pyproject.toml found in $SourceDir. Copy the 02-integrity-monitor folder onto this machine and point -SourceDir at it."
     return
 }
 $py = Get-Command python -ErrorAction SilentlyContinue
-if (-not $py) { Write-Fail "未找到 python。请先安装 Python 3.10+(见 docs\downloads.md)。"; return }
+if (-not $py) { Write-Fail "python not found. Install Python 3.10+ first (see docs\downloads.md)."; return }
 
 # 1) venv
 if (-not (Test-Path $WorkDir)) { New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null }
 $venv = Join-Path $WorkDir '.venv'
 $venvPy = Join-Path $venv 'Scripts\python.exe'
 if (-not (Test-Path $venvPy)) {
-    Write-Host "创建 venv: $venv" -ForegroundColor Cyan
+    Write-Host "Creating venv: $venv" -ForegroundColor Cyan
     & python -m venv $venv
 }
-if (-not (Test-Path $venvPy)) { Write-Fail "venv 创建失败。"; return }
+if (-not (Test-Path $venvPy)) { Write-Fail "venv creation failed."; return }
 
-# 2) 安装(联网 或 离线 wheelhouse)
-Write-Host "安装 cafesec-integrity-monitor(可编辑 + windows 额外依赖)..." -ForegroundColor Cyan
+# 2) Install (online, or from an offline wheelhouse)
+Write-Host "Installing cafesec-integrity-monitor (editable + windows extras)..." -ForegroundColor Cyan
 & $venvPy -m pip install --upgrade pip | Out-Null
 if ($WheelDir) {
-    if (-not (Test-Path $WheelDir)) { Write-Fail "WheelDir 不存在: $WheelDir"; return }
+    if (-not (Test-Path $WheelDir)) { Write-Fail "WheelDir does not exist: $WheelDir"; return }
     & $venvPy -m pip install --no-index --find-links $WheelDir -e "$SourceDir[windows]"
 } else {
     & $venvPy -m pip install -e "$SourceDir[windows]"
 }
 if ($LASTEXITCODE -ne 0) {
-    Write-Warn2 "带 [windows] 额外依赖安装失败,回退为仅核心依赖(事件日志解析功能可能受限)。"
+    Write-Warn2 "Install with the [windows] extras failed; falling back to the core dependencies only (event log parsing may be limited)."
     & $venvPy -m pip install -e $SourceDir
-    if ($LASTEXITCODE -ne 0) { Write-Fail "安装失败。若处于断网阶段,请用 -WheelDir 指定离线 wheel 目录。"; return }
+    if ($LASTEXITCODE -ne 0) { Write-Fail "Install failed. If you are offline, point -WheelDir at an offline wheel directory."; return }
 }
-# 验证入口可用
+# Check the entry point works
 & $venvPy -m integrity_monitor --help *> $null
-if ($LASTEXITCODE -ne 0) { Write-Warn2 "`python -m integrity_monitor` 自检返回非零,请检查安装。" }
-else { Write-Ok "完整性监控已安装,入口可用(python -m integrity_monitor)。" }
+if ($LASTEXITCODE -ne 0) { Write-Warn2 "`python -m integrity_monitor` self-check returned non-zero; check the installation." }
+else { Write-Ok "Integrity monitor installed; entry point works (python -m integrity_monitor)." }
 
-if ($InstallOnly) { Write-Step "仅安装完成。"; return }
+if ($InstallOnly) { Write-Step "Install-only run complete."; return }
 
-# 3) 基线 + 扫描
+# 3) Baseline + scan
 if (-not (Test-Path $BillingPath)) {
-    Write-Warn2 "billing 路径不存在: $BillingPath。先创建一个用于演示(放几个示例文件),或用 -BillingPath 指向真实路径。"
+    Write-Warn2 "Billing path does not exist: $BillingPath. Create one for the demo first (with a few sample files), or point -BillingPath at a real path."
     New-Item -ItemType Directory -Path $BillingPath -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $BillingPath 'billing-agent.cfg') -Value 'demo=true' -Encoding ASCII
 }
 $store = Join-Path $WorkDir 'baseline.json'
 $hmac  = Join-Path $WorkDir 'hmac.key'
 if (-not (Test-Path $hmac)) {
-    # 生成 32 字节随机 HMAC 密钥(密钥与基线不要放同一可写目录 —— 此处演示,生产请分离)
+    # Generate a 32-byte random HMAC key (keep the key and the baseline out of the same writable directory; this is a demo, separate them in production)
     $bytes = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
     [System.IO.File]::WriteAllBytes($hmac, $bytes)
-    Write-Ok "已生成 HMAC 密钥: $hmac(生产环境请放到收银用户不可写的位置)。"
+    Write-Ok "Generated HMAC key: $hmac (in production, put it where the billing user cannot write)."
 }
 
-Write-Step "建立基线: $BillingPath"
+Write-Step "Building baseline: $BillingPath"
 & $venvPy -m integrity_monitor baseline create --path $BillingPath --store $store --hmac-key-file $hmac
-Write-Step "对照扫描"
+Write-Step "Comparison scan"
 & $venvPy -m integrity_monitor scan --path $BillingPath --store $store --hmac-key-file $hmac
-Write-Step "校验基线签名"
+Write-Step "Verifying the baseline signature"
 & $venvPy -m integrity_monitor verify --store $store --hmac-key-file $hmac
 
-Write-Step "完成"
-Write-Host "在靶场里改动一个 billing 文件后再 scan,即可看到 drift 检出(完整性监控在真实遥测上的验证)。" -ForegroundColor Gray
-Write-Host "进程/事件日志异常检查会消费本机真实 Sysmon/Security 日志(见 02-integrity-monitor\docs)。" -ForegroundColor Gray
+Write-Step "Done"
+Write-Host "Change a billing file in the lab and scan again to see the drift detected (validating the integrity monitor on real telemetry)." -ForegroundColor Gray
+Write-Host "The process / event log anomaly checks consume this machine's real Sysmon/Security logs (see 02-integrity-monitor\docs)." -ForegroundColor Gray

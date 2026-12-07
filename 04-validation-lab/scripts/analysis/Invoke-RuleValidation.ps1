@@ -1,34 +1,34 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  接缝①:直接校验主仓 01-hardening-checklist/detection 下的【真实】Sigma / YARA 规则,产出报告。
+  Seam 1: validates the [real] Sigma / YARA rules under the main repo's 01-hardening-checklist/detection directly, and writes a report.
 .DESCRIPTION
-  这是验证靶场与检测规则之间的接缝。它不复制规则,而是从仓库的 detection 目录就地读取:
-    * Sigma:用 sigma-cli 的 opensearch 后端做 `sigma convert` —— 能转换 = 规则语法/字段可用。
-    * YARA :用 yara64.exe 编译每条规则(对空临时文件扫描,退出码 0 = 可编译);可选对 -Target 实扫。
-  产出 reports\rule-validation-<时间>.md 与 .jsonl。
+  This is the seam between the validation lab and the detection rules. It does not copy the rules; it reads them in place from the repo's detection directory:
+    * Sigma: `sigma convert` with sigma-cli's opensearch backend. Converts = the rule's syntax and fields are usable.
+    * YARA : compiles each rule with yara64.exe (scanning an empty temp file; exit code 0 = compiles); optionally scans -Target for real.
+  Writes reports\rule-validation-<timestamp>.md and .jsonl.
 
-  诚实边界:本脚本做的是【离线的规则可转换/可编译校验】(catch 语法/字段错误)。
-  "规则在真实遥测上是否命中"需要在【运行中的靶场】里做:部署 Sysmon/WEF/Wazuh 后,
-  由你本人在隔离环境内手动触发良性动作(如停一个测试服务),再到 Wazuh/ForwardedEvents 里确认命中。
-  本脚本不执行任何攻击/触发动作。
+  Honest boundary: this script does [offline convert/compile checks of the rules] (catching syntax/field errors).
+  "Does the rule fire on real telemetry" has to be checked in the [running lab]: after deploying Sysmon/WEF/Wazuh,
+  you trigger a benign action by hand inside the isolated environment (such as stopping a test service), then confirm the hit in Wazuh/ForwardedEvents.
+  This script performs no attack or trigger action.
 
 .PARAMETER SigmaDir
-  Sigma 规则目录。默认取 lab.psd1 的 Repo.DetectionSigma(相对本模块根解析到 ../01-.../detection/sigma)。
+  Sigma rule directory. Defaults to Repo.DetectionSigma in lab.psd1 (resolved relative to the module root to ../01-.../detection/sigma).
 .PARAMETER YaraDir
-  YARA 规则目录。默认取 lab.psd1 的 Repo.DetectionYara。
+  YARA rule directory. Defaults to Repo.DetectionYara in lab.psd1.
 .PARAMETER Target
-  (可选)用 YARA 规则实扫的目录/文件;不给则只做编译校验。
+  (Optional) Directory/file to scan with the YARA rules; without it only the compile check runs.
 .PARAMETER YaraExe
-  yara64.exe 路径,默认 downloads\tools\yara64.exe(见 Setup-RuleEngines.ps1)。
+  Path to yara64.exe, default downloads\tools\yara64.exe (see Setup-RuleEngines.ps1).
 .PARAMETER Pipeline
-  sigma convert 用的处理管线,默认 ecs_windows(贴合 Sysmon/Windows 字段)。
+  Processing pipeline for sigma convert, default ecs_windows (matches Sysmon/Windows fields).
 .EXAMPLE
-  .\Invoke-RuleValidation.ps1                       # 校验仓库全部 Sigma/YARA 规则
+  .\Invoke-RuleValidation.ps1                       # Validate every Sigma/YARA rule in the repo
 .EXAMPLE
-  .\Invoke-RuleValidation.ps1 -Target C:\Samples    # 额外用 YARA 实扫一个目录
+  .\Invoke-RuleValidation.ps1 -Target C:\Samples    # Also scan a directory with YARA
 .NOTES
-  无需管理员。需 sigma-cli(opensearch 后端)与 yara64.exe —— 由 Setup-RuleEngines.ps1 在临时联网阶段装好。
+  No administrator needed. Needs sigma-cli (opensearch backend) and yara64.exe, installed by Setup-RuleEngines.ps1 during the temporarily online phase.
 #>
 [CmdletBinding()]
 param(
@@ -42,7 +42,7 @@ param(
     # OpenSearch (an Elasticsearch fork), so we pass --disable-pipeline-check on the convert below.
     [string]$SigmaTarget = 'opensearch_lucene'
 )
-$ErrorActionPreference = 'Continue'   # 规则转换/编译失败是数据,不应终止脚本
+$ErrorActionPreference = 'Continue'   # A failed rule conversion/compile is data and must not end the script
 . "$PSScriptRoot\..\lib\Common.ps1"
 
 $moduleRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # 04-validation-lab\
@@ -59,22 +59,22 @@ if (-not $SigmaDir) { $SigmaDir = Resolve-RepoPath $cfg.Repo.DetectionSigma }
 if (-not $YaraDir)  { $YaraDir  = Resolve-RepoPath $cfg.Repo.DetectionYara }
 if (-not $YaraExe)  { $YaraExe  = Join-Path $moduleRoot 'downloads\tools\yara64.exe' }
 
-Write-Step "规则校验(消费主仓 01-hardening-checklist/detection)"
-Write-Host "  Sigma 目录: $SigmaDir" -ForegroundColor Gray
-Write-Host "  YARA  目录: $YaraDir"  -ForegroundColor Gray
+Write-Step "Rule validation (consuming the main repo's 01-hardening-checklist/detection)"
+Write-Host "  Sigma dir: $SigmaDir" -ForegroundColor Gray
+Write-Host "  YARA  dir: $YaraDir"  -ForegroundColor Gray
 
 $results = @()
 
 # ---------- Sigma ----------
-Write-Step "Sigma → opensearch 转换校验"
+Write-Step "Sigma -> opensearch conversion check"
 $sigmaCmd = Get-Command sigma -ErrorAction SilentlyContinue
 if (-not $sigmaCmd) {
-    Write-Warn2 "未找到 sigma(先在临时联网阶段跑 analysis\Setup-RuleEngines.ps1)。跳过 Sigma 校验。"
+    Write-Warn2 "sigma not found (run analysis\Setup-RuleEngines.ps1 during the temporarily online phase first). Skipping the Sigma check."
 } elseif (-not (Test-Path $SigmaDir)) {
-    Write-Warn2 "Sigma 目录不存在: $SigmaDir。跳过。"
+    Write-Warn2 "Sigma directory does not exist: $SigmaDir. Skipping."
 } else {
     $sigmaFiles = Get-ChildItem -Path $SigmaDir -Recurse -Filter *.yml -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike '*example*' }   # 跳过 *.example.yml 调优样例
+        Where-Object { $_.Name -notlike '*example*' }   # Skip the *.example.yml tuning samples
     foreach ($f in $sigmaFiles) {
         $global:LASTEXITCODE = 0
         # sigma-cli writes progress ("Parsing Sigma rules") to stderr, so $? is unreliable here
@@ -89,15 +89,15 @@ if (-not $sigmaCmd) {
 }
 
 # ---------- YARA ----------
-$yaraHeader = 'YARA 编译校验'
-if ($Target) { $yaraHeader += " + 实扫 $Target" }
+$yaraHeader = 'YARA compile check'
+if ($Target) { $yaraHeader += " + live scan of $Target" }
 Write-Step $yaraHeader
 if (-not (Test-Path $YaraExe)) {
-    Write-Warn2 "未找到 yara64.exe ($YaraExe)。先跑 analysis\Setup-RuleEngines.ps1。跳过 YARA 校验。"
+    Write-Warn2 "yara64.exe not found ($YaraExe). Run analysis\Setup-RuleEngines.ps1 first. Skipping the YARA check."
 } elseif (-not (Test-Path $YaraDir)) {
-    Write-Warn2 "YARA 目录不存在: $YaraDir。跳过。"
+    Write-Warn2 "YARA directory does not exist: $YaraDir. Skipping."
 } else {
-    # 编译校验用的空临时文件(yara 需要一个扫描目标)
+    # Empty temp file for the compile check (yara needs a scan target)
     $tmp = Join-Path $env:TEMP ("cafesec_yara_probe_{0}.bin" -f $PID)
     Set-Content -LiteralPath $tmp -Value 'cafesec-rule-compile-probe' -Encoding ASCII
     try {
@@ -106,7 +106,7 @@ if (-not (Test-Path $YaraExe)) {
             $scanPath = if ($Target) { $Target } else { $tmp }
             $global:LASTEXITCODE = 0
             $out = & $YaraExe -w $r.FullName $scanPath 2>&1
-            # yara: 0 = 成功(命中或未命中均 0);非 0 = 编译/运行错误
+            # yara: 0 = success (0 whether or not anything matched); non-zero = compile/run error
             $ok = ($LASTEXITCODE -eq 0)
             $hits = if ($ok -and $Target) { @($out | Where-Object { $_ -and $_ -notmatch '^yara' }).Count } else { 0 }
             $msg = if ($ok) { if ($Target) { "compiled; matches=$hits" } else { 'compiled' } } else { (($out | Out-String).Trim() -split "`n" | Select-Object -First 2) -join ' ' }
@@ -119,7 +119,7 @@ if (-not (Test-Path $YaraExe)) {
     }
 }
 
-# ---------- 报告 ----------
+# ---------- Report ----------
 $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
 $reportDir = Join-Path $moduleRoot 'reports'
 if (-not (Test-Path $reportDir)) { New-Item -ItemType Directory -Path $reportDir -Force | Out-Null }
@@ -132,7 +132,7 @@ $fail = @($results | Where-Object { -not $_.ok }).Count
 $md = @()
 $md += "# Rule validation report ($stamp)"
 $md += ""
-$md += "> 合成实验室证据(规则可转换/可编译校验)。非现场验证;引用前须人工复核。"
+$md += "> Synthetic lab evidence (rule convert/compile check). Not field validation; requires human review before it is cited."
 $md += ""
 $md += "Source rules: ``01-hardening-checklist/detection`` | Pipeline: ``$Pipeline`` | Pass: **$pass** Fail: **$fail**"
 $md += ""
@@ -144,7 +144,7 @@ foreach ($r in $results) {
 Set-Content -LiteralPath $mdPath -Value ($md -join "`r`n") -Encoding UTF8
 $results | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content -LiteralPath $jsonl -Encoding UTF8
 
-Write-Step "完成: Pass=$pass Fail=$fail"
-Write-Host "  报告: $mdPath" -ForegroundColor Gray
-Write-Host "  数据: $jsonl"  -ForegroundColor Gray
-Write-Host "  下一步:在运行中的靶场里部署 Sysmon/WEF/Wazuh 后,手动触发良性动作以做【实弹】命中验证(见 COVERAGE.md)。" -ForegroundColor Gray
+Write-Step "Done: Pass=$pass Fail=$fail"
+Write-Host "  Report: $mdPath" -ForegroundColor Gray
+Write-Host "  Data:   $jsonl"  -ForegroundColor Gray
+Write-Host "  Next: after deploying Sysmon/WEF/Wazuh in the running lab, trigger benign actions by hand for [live-fire] hit validation (see COVERAGE.md)." -ForegroundColor Gray

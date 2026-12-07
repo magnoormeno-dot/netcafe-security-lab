@@ -1,14 +1,14 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  按 config\lab.psd1 创建 4 台 Gen2 虚拟机,全部接入隔离私有交换机。
+  Create the 4 Gen2 virtual machines from config\lab.psd1, all attached to the isolated private switch.
 .DESCRIPTION
-  创建内容:动态 VHDX、指定内存/vCPU、连接 CafeSec-Isolated 交换机、挂载安装 ISO。
-  Linux(Ubuntu)使用 MicrosoftUEFICertificateAuthority Secure Boot 模板;
-  Windows 使用默认 MicrosoftWindows 模板。
-  幂等:同名 VM 已存在则跳过(不会覆盖你已安装的系统)。
+  Creates: dynamic VHDX, the specified memory/vCPU, a connection to the CafeSec-Isolated switch, and the mounted install ISO.
+  Linux (Ubuntu) uses the MicrosoftUEFICertificateAuthority Secure Boot template;
+  Windows uses the default MicrosoftWindows template.
+  Idempotent: an existing VM with the same name is skipped (your installed system is never overwritten).
 .PARAMETER WhatIf
-  只打印将要执行的动作,不实际创建。
+  Only print the actions that would run; create nothing.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param()
@@ -16,19 +16,19 @@ param()
 Assert-Admin
 $cfg = Get-LabConfig
 
-# 确保存放目录存在
+# Make sure the storage directories exist
 foreach ($p in @($cfg.Paths.VmRoot, $cfg.Paths.IsoRoot)) {
-    if (-not (Test-Path $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null; Write-Ok "已创建目录 $p" }
+    if (-not (Test-Path $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null; Write-Ok "Created directory $p" }
 }
 
 $switch = Get-VMSwitch -Name $cfg.Network.SwitchName -ErrorAction SilentlyContinue
-if (-not $switch) { Write-Fail "隔离交换机 '$($cfg.Network.SwitchName)' 不存在。请先运行 02-New-IsolatedSwitch.ps1"; return }
+if (-not $switch) { Write-Fail "Isolated switch '$($cfg.Network.SwitchName)' does not exist. Run 02-New-IsolatedSwitch.ps1 first"; return }
 
 foreach ($vm in $cfg.VMs) {
     Write-Step "VM: $($vm.Name)  [$($vm.Role)]  $($vm.OS)"
 
     if (Get-VM -Name $vm.Name -ErrorAction SilentlyContinue) {
-        Write-Warn2 "VM '$($vm.Name)' 已存在,跳过创建。"
+        Write-Warn2 "VM '$($vm.Name)' already exists; skipping."
         continue
     }
 
@@ -36,7 +36,7 @@ foreach ($vm in $cfg.VMs) {
     $vhdPath = Join-Path $vmDir "$($vm.Name).vhdx"
     $isoPath = Join-Path $cfg.Paths.IsoRoot $vm.IsoFile
 
-    if ($PSCmdlet.ShouldProcess($vm.Name, "创建 Gen$($vm.Generation) VM,内存 $($vm.MemoryGB)GB,$($vm.CPU) vCPU,磁盘 $($vm.DiskGB)GB 动态")) {
+    if ($PSCmdlet.ShouldProcess($vm.Name, "Create Gen$($vm.Generation) VM, memory $($vm.MemoryGB)GB, $($vm.CPU) vCPU, disk $($vm.DiskGB)GB dynamic")) {
 
         New-VM -Name $vm.Name -Generation $vm.Generation `
                -MemoryStartupBytes ($vm.MemoryGB * 1GB) `
@@ -44,49 +44,49 @@ foreach ($vm in $cfg.VMs) {
                -SwitchName $cfg.Network.SwitchName -Path $cfg.Paths.VmRoot | Out-Null
 
         Set-VMProcessor   -VMName $vm.Name -Count $vm.CPU
-        # 固定内存(实验环境求稳定可预测;如需动态内存自行调整)
+        # Fixed memory (stable and predictable for a lab; adjust yourself if you need dynamic memory)
         Set-VMMemory      -VMName $vm.Name -DynamicMemoryEnabled $false -StartupBytes ($vm.MemoryGB * 1GB)
 
-        # Secure Boot 模板
+        # Secure Boot template
         if ($vm.SecureBoot -eq 'Linux') {
             Set-VMFirmware -VMName $vm.Name -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority
         } else {
             Set-VMFirmware -VMName $vm.Name -EnableSecureBoot On
         }
 
-        # vTPM:Windows 11 安装强制要求 TPM 2.0,而 Gen2 VM 默认【无】TPM,必须显式启用,
-        # 否则两台 Win11 客户机会卡在 "这台电脑无法运行 Windows 11" 而装不下去。
-        # 顺序关键:先 Set-VMKeyProtector(本地密钥保护器)再 Enable-VMTPM,反之会失败。
-        # 独立宿主(无 HGS/域)用本地密钥保护器即可;Win11/Server 2022 宿主会自动生成所需证书。
+        # vTPM: Windows 11 setup requires TPM 2.0, and a Gen2 VM has [no] TPM by default, so it must be enabled explicitly,
+        # or both Win11 clients get stuck at "This PC can't run Windows 11" and cannot install.
+        # Order matters: Set-VMKeyProtector (local key protector) first, then Enable-VMTPM; the reverse fails.
+        # A standalone host (no HGS/domain) can use the local key protector; a Win11/Server 2022 host generates the needed certificates itself.
         if ($vm.Generation -eq 2 -and $vm.SecureBoot -eq 'Windows') {
             Set-VMKeyProtector -VMName $vm.Name -NewLocalKeyProtector
             Enable-VMTPM       -VMName $vm.Name
-            Write-Ok "$($vm.Name) 已启用 vTPM (Win11 安装前置要求)"
+            Write-Ok "$($vm.Name): vTPM enabled (required to install Win11)"
         }
 
-        # 始终添加 DVD 光驱并设为首选启动;镜像可现在挂或稍后手动挂。
-        # (空 VHDX 无法引导、Gen2 无传统 BIOS 回退 —— 若仅在有 ISO 时才设启动项,
-        #  那么"先建 VM 后挂镜像"的路径会因无引导项而开不了机。)
+        # Always add a DVD drive and make it the first boot device; the image can be mounted now or later by hand.
+        # (An empty VHDX cannot boot and Gen2 has no legacy BIOS fallback. If the boot entry were set only when an ISO exists,
+        #  the "create the VM first, mount the image later" path would not boot for lack of a boot entry.)
         Add-VMDvdDrive -VMName $vm.Name
         $dvd = Get-VMDvdDrive -VMName $vm.Name
         Set-VMFirmware -VMName $vm.Name -FirstBootDevice $dvd
         if (Test-Path $isoPath) {
             Set-VMDvdDrive -VMName $vm.Name -Path $isoPath
-            Write-Ok "已挂载安装镜像并设为首选启动: $($vm.IsoFile)"
+            Write-Ok "Mounted the install image and made it the first boot device: $($vm.IsoFile)"
         } else {
-            Write-Warn2 "未找到 ISO: $isoPath  —— VM 已建好,光驱已设为首选启动;稍后只需 Set-VMDvdDrive -VMName $($vm.Name) -Path <iso> 即可开机。"
+            Write-Warn2 "ISO not found: $isoPath. The VM is created and the DVD drive is the first boot device; later just run Set-VMDvdDrive -VMName $($vm.Name) -Path <iso> and start it."
         }
 
-        # 启用 Guest Service Interface:便于隔离状态下用 Copy-VMFile 注入文件(无需联网)
+        # Enable Guest Service Interface: lets Copy-VMFile inject files while isolated (no network needed)
         Enable-VMIntegrationService -VMName $vm.Name -Name 'Guest Service Interface' -ErrorAction SilentlyContinue
 
-        Write-Ok "$($vm.Name) 创建完成 -> 计划静态 IP $($vm.IP)/$($cfg.Network.Prefix)"
+        Write-Ok "$($vm.Name) created -> planned static IP $($vm.IP)/$($cfg.Network.Prefix)"
     }
 }
 
-Write-Step "所有 VM 处理完毕"
+Write-Step "All VMs processed"
 Get-VM | Where-Object Name -like 'CSL-*' |
     Format-Table Name, State, ProcessorCount, @{n='MemGB';e={[math]::Round($_.MemoryStartup/1GB,0)}}, @{n='Switch';e={(Get-VMNetworkAdapter $_.Name).SwitchName}} -AutoSize
 
-Write-Host "提示:VM 网卡现已接入隔离交换机。系统装完后,在每台 VM 内运行 guest\Set-StaticIP.ps1 配置 10.10.10.x。" -ForegroundColor Gray
-Write-Host "重要:OS 与防御工具的安装见 docs\02-network-isolation.md 的【两阶段搭建】说明。" -ForegroundColor Yellow
+Write-Host "Tip: the VM NICs are now attached to the isolated switch. After installing each OS, run guest\Set-StaticIP.ps1 inside every VM to set 10.10.10.x." -ForegroundColor Gray
+Write-Host "Important: for installing the OS and defensive tools, see the [two-phase build] section in docs\02-network-isolation.md." -ForegroundColor Yellow
