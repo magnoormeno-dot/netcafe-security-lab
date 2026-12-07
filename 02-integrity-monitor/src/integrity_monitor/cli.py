@@ -266,13 +266,17 @@ class _AlertDispatcher:
         key = (id(alerter), alert.stable_key())
         try:
             alerter.emit(alert)
-        except AlertDeliveryError as exc:
+        except Exception as exc:
+            # Any backend failure, not only the expected delivery errors, must
+            # leave the run going: one bad alert must not cost the others.
+            # Only AlertDeliveryError text is known to be free of secrets.
+            error = str(exc) if isinstance(exc, AlertDeliveryError) else type(exc).__name__
             if key not in self._pending:
                 LOGGER.error(
                     "alert_delivery_failed",
                     extra={
                         "backend": type(alerter).__name__,
-                        "error": str(exc),
+                        "error": error,
                         "title": alert.title,
                     },
                 )
@@ -326,11 +330,25 @@ def _baseline_failure_alert(store: str, error: Exception) -> Alert:
     )
 
 
+# Rules that fire once per event and can fire thousands of times in a few
+# minutes (a password-guessing run). They share one alert per host, or per
+# host, user, and source for bursts, inside the dedup window.
+_FAILED_LOGON_RULE = "event.failed_logon"
+_FAILED_LOGON_BURST_RULE = "event.failed_logon_burst"
+
+
 def _event_dedup_key(finding: EventFinding) -> str:
     key = f"{finding.rule_id}:{finding.event.computer}:{finding.event.event_id}"
+    if finding.rule_id == _FAILED_LOGON_RULE:
+        return key
+    if finding.rule_id == _FAILED_LOGON_BURST_RULE:
+        user = finding.evidence.get("user", "")
+        source_address = finding.evidence.get("source_address", "")
+        return f"{key}:{user}:{source_address}"
     record_number = finding.event.data.get("record_number")
-    # Distinct log records are distinct alerts. Without a record number, fall
-    # back to one alert per rule, host, and event ID inside the window.
+    # Other rules fire on rare, individually meaningful events, so distinct
+    # log records are distinct alerts. Without a record number, fall back to
+    # one alert per rule, host, and event ID inside the window.
     return key if record_number is None else f"{key}:{record_number}"
 
 
@@ -553,9 +571,22 @@ def verify(store: str, hmac_key_file: str) -> None:
     versions = manager.list_versions()
     if not versions:
         raise click.ClickException(f"No baseline versions found in {store}")
-    failures = [version.version_id for version in versions if not manager.verify_version(version)]
+    # Name the reason per version. An unsigned version is either a baseline
+    # created without a key or one whose signature was stripped, and the
+    # operator has to tell those apart, so it still counts as a failure.
+    failures = [
+        version.version_id if version.signature else f"{version.version_id} (unsigned)"
+        for version in versions
+        if not manager.verify_version(version)
+    ]
     if failures:
-        raise click.ClickException(f"Baseline verification failed: {', '.join(failures)}")
+        message = f"Baseline verification failed: {', '.join(failures)}"
+        if any(not version.signature for version in versions):
+            message += (
+                ". If these versions were created without --hmac-key-file, recreate them"
+                " with a key; otherwise treat a missing signature as tampering."
+            )
+        raise click.ClickException(message)
     click.echo(f"All {len(versions)} baseline version(s) verified.")
 
 
@@ -659,6 +690,12 @@ def monitor(
                     details=event_finding.evidence,
                 )
             )
+
+        # Move the event-log bookmarks forward only once every alert is out.
+        # Otherwise the next run, often a new process under `--once`, reads
+        # the same events again instead of losing their alerts.
+        if not dispatcher.undelivered:
+            event_analyzer.commit()
 
         if once:
             if not baseline_ok:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
@@ -190,6 +191,33 @@ def test_webhook_wraps_connection_errors_without_leaking_url(
 
     assert "secret-token" not in str(excinfo.value)
     assert "ConnectionError" in str(excinfo.value)
+
+
+def test_webhook_renders_non_json_details_as_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class OkResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_post(_url: str, *, json: dict[str, Any], timeout: float) -> OkResponse:
+        sent.append(json)
+        return OkResponse()
+
+    monkeypatch.setattr("integrity_monitor.alerting.webhook.requests.post", fake_post)
+    seen_at = datetime(2026, 11, 9, 20, 15, tzinfo=timezone.utc)
+    alert = Alert(
+        title="Writable execution",
+        severity="medium",
+        source="process",
+        description="x",
+        details={"path": Path("C:/Users/Public/tool.exe"), "seen_at": seen_at},
+    )
+
+    assert WebhookAlerter("https://example.test/generic").emit(alert)
+    details = cast(dict[str, Any], sent[0]["details"])
+    assert details["seen_at"] == str(seen_at)
+    assert details["path"] == str(Path("C:/Users/Public/tool.exe"))
 
 
 def test_webhook_reports_http_status_on_rejection(monkeypatch: pytest.MonkeyPatch) -> None:

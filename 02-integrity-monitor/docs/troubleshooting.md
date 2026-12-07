@@ -37,7 +37,8 @@ Or use only `sha256` in configuration.
 - Confirm the process has permission to read Security and System logs.
 - Only classic logs are read. A channel name containing `/`, such as `Microsoft-Windows-PowerShell/Operational`, is skipped with an `event_channel_not_supported` warning.
 - After the first read, each poll returns only events newer than the bookmark. An empty result on a quiet host is expected.
-- For `monitor --once` on a schedule, set `--event-state-file` or `event_analyzer.state_file`. Without it every run starts again from the most recent events.
+- For `monitor --once` on a schedule, set `--event-state-file` or `event_analyzer.state_file`. Without it every run starts again from the most recent events, and failed-logon bursts that span two runs are missed.
+- The state file is written only when every alert of the run was delivered. After a failed delivery the next run reads the same events again, so an alert may arrive twice at a backend that did receive it. That is deliberate: a duplicate is better than a lost alert.
 - An `event_log_gap` warning means events were lost between polls, either because the log wrapped or because more than the backlog limit arrived. Enlarge the log or poll more often.
 
 ## Webhook Alerts Fail

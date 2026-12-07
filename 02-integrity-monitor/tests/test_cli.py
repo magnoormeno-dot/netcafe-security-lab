@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from pathlib import Path
@@ -13,11 +14,17 @@ from integrity_monitor.alerting import Alert, AlertDeliveryError, Alerter
 from integrity_monitor.cli import (
     _AlertDispatcher,
     _event_analyzer_from_config,
+    _event_dedup_key,
     _load_config,
     _process_monitor_from_config,
     main,
 )
-from integrity_monitor.core.event_analyzer import JsonEventProvider, WindowsEventProvider
+from integrity_monitor.core.event_analyzer import (
+    EventFinding,
+    EventRecord,
+    JsonEventProvider,
+    WindowsEventProvider,
+)
 from integrity_monitor.core.process_monitor import ProcessFinding
 
 
@@ -155,6 +162,9 @@ def test_cli_verify_passes_for_signed_store_and_fails_for_unsigned(
     assert "All 1 baseline version(s) verified." in ok.output
     assert bad.exit_code == 1
     assert "Baseline verification failed" in bad.output
+    # The reason is named, so a keyless pilot is not mistaken for tampering.
+    assert "(unsigned)" in bad.output
+    assert "recreate them with a key" in bad.output
 
 
 def test_cli_scan_fails_and_alerts_when_baseline_is_missing(
@@ -349,6 +359,105 @@ def test_alert_dispatcher_retries_undelivered_alerts() -> None:
 
     assert dispatcher.undelivered == 0
     assert alerter.sent == ["Log cleared"]
+
+
+def test_alert_dispatcher_survives_unexpected_backend_errors() -> None:
+    class BrokenAlerter(Alerter):
+        def _send(self, alert: Alert) -> None:
+            raise TypeError("Object of type datetime is not JSON serializable")
+
+    healthy = FlakyAlerter(failures=0)
+    dispatcher = _AlertDispatcher([BrokenAlerter(), healthy])
+
+    dispatcher.emit(Alert(title="Log cleared", severity="critical", source="unit", description="x"))
+
+    # The broken backend does not stop delivery to the others.
+    assert healthy.sent == ["Log cleared"]
+    assert dispatcher.undelivered == 1
+
+
+def failed_logon_finding(record_number: int, *, user: str = "cashier") -> EventFinding:
+    event = EventRecord(
+        event_id=4625,
+        source="Security",
+        channel="Security",
+        computer="CLIENT-01",
+        data={"record_number": record_number},
+    )
+    return EventFinding(
+        rule_id="event.failed_logon",
+        severity="low",
+        title="Failed logon observed",
+        description="x",
+        event=event,
+        evidence={"user": user},
+    )
+
+
+def test_event_dedup_key_collapses_failed_logon_floods() -> None:
+    first = failed_logon_finding(100)
+    second = failed_logon_finding(101)
+    burst = dataclasses.replace(
+        first,
+        rule_id="event.failed_logon_burst",
+        evidence={"user": "cashier", "source_address": "10.0.0.5"},
+    )
+    later_burst = dataclasses.replace(burst, event=second.event)
+    other_source = dataclasses.replace(
+        burst, evidence={"user": "cashier", "source_address": "10.0.0.6"}
+    )
+    log_clear = dataclasses.replace(first, rule_id="event.security_log_cleared")
+    other_clear = dataclasses.replace(second, rule_id="event.security_log_cleared")
+
+    # One alert per host for single failures, per user and source for bursts.
+    assert _event_dedup_key(first) == _event_dedup_key(second)
+    assert _event_dedup_key(burst) == _event_dedup_key(later_burst)
+    assert _event_dedup_key(burst) != _event_dedup_key(other_source)
+    # Rare events stay one alert per log record.
+    assert _event_dedup_key(log_clear) != _event_dedup_key(other_clear)
+
+
+class RecordingAnalyzer:
+    """Stand-in event analyzer that records whether its state was committed."""
+
+    def __init__(self) -> None:
+        self.commits = 0
+
+    def analyze(self) -> list[EventFinding]:
+        finding = failed_logon_finding(7)
+        return [dataclasses.replace(finding, rule_id="event.security_log_cleared")]
+
+    def commit(self) -> None:
+        self.commits += 1
+
+
+@pytest.mark.parametrize(("webhook_up", "expected_commits"), [(True, 1), (False, 0)])
+def test_cli_monitor_once_commits_event_state_only_after_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, webhook_up: bool, expected_commits: int
+) -> None:
+    analyzer = RecordingAnalyzer()
+    monkeypatch.setattr("integrity_monitor.cli.ProcessMonitor", QuietProcessMonitor)
+    monkeypatch.setattr(
+        "integrity_monitor.cli._event_analyzer_from_config", lambda *_a, **_k: analyzer
+    )
+
+    class OkResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+    def post(url: str, *, json: dict[str, Any], timeout: float) -> OkResponse:
+        if not webhook_up:
+            raise requests.ConnectionError("down")
+        return OkResponse()
+
+    monkeypatch.setattr("integrity_monitor.alerting.webhook.requests.post", post)
+
+    result = CliRunner().invoke(
+        main, ["monitor", "--once", "--webhook-url", "https://example.test/hook"]
+    )
+
+    assert analyzer.commits == expected_commits
+    assert result.exit_code == (0 if webhook_up else 1)
 
 
 def test_load_config_reports_unknown_keys(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

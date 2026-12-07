@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import requests
@@ -39,7 +40,10 @@ class WebhookAlerter(Alerter):
         self.timeout_seconds = timeout_seconds
 
     def _send(self, alert: Alert) -> None:
-        payload = self._payload(alert)
+        # Alert details can hold paths, timestamps, and other values that plain
+        # JSON cannot encode. Render them as text, as the file backend does,
+        # instead of failing the delivery.
+        payload = json.loads(json.dumps(self._payload(alert), default=str))
         try:
             response = requests.post(self.url, json=payload, timeout=self.timeout_seconds)
             response.raise_for_status()

@@ -139,7 +139,8 @@ approved-change-account filter works without over-suppressing.
   `TimeCreated`.
 - Autorun (`Run`/`RunOnce`) and AppLocker (`SrpV2`) keys match on the key path
   alone, because their value names are arbitrary. Every other watched key is
-  paired with specific value names.
+  paired with specific value names, matched exactly (`Start` does not match
+  `DelayedAutostart`).
 - The approved-change filter matches account names exactly. An account whose
   name only contains `svc_patch` or `svc_config` is not exempt.
 

@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, ClassVar, Protocol
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 from integrity_monitor.utils.platform import is_windows
 
@@ -48,6 +48,17 @@ class EventProvider(Protocol):
         """Return normalized events."""
 
 
+@runtime_checkable
+class StatefulEventProvider(Protocol):
+    """An event provider that keeps its read position between runs."""
+
+    def saved_state(self, name: str) -> object:
+        """Return a value another component stored with the read position."""
+
+    def commit(self, extras: dict[str, Any] | None = None) -> None:
+        """Persist the read position, plus ``extras``, once events are handled."""
+
+
 class Win32EventLike(Protocol):
     """Subset of pywin32 event attributes used by the provider."""
 
@@ -78,10 +89,10 @@ class JsonEventProvider:
         payload = json.loads(self.path.read_text(encoding="utf-8"))
         if not isinstance(payload, list):
             raise ValueError("Event JSON must contain a list")
-        return [self._record_from_dict(dict(item)) for item in payload]
+        return [self.record_from_dict(dict(item)) for item in payload]
 
     @staticmethod
-    def _record_from_dict(item: dict[str, Any]) -> EventRecord:
+    def record_from_dict(item: dict[str, Any]) -> EventRecord:
         return EventRecord(
             event_id=int(item["event_id"]),
             source=str(item.get("source", "")),
@@ -104,6 +115,9 @@ class WindowsEventProvider:
 
     Bookmarks live in memory. Pass ``state_path`` to persist them, which is
     required for gap-free coverage when each poll is a separate process.
+    Reading never writes the file: call ``commit`` once the returned events
+    have been handled (their alerts delivered). A run that stops before
+    committing reads the same events again next time instead of losing them.
 
     Only classic logs (Security, System, Application, and other names without
     a ``/``) are supported. Channels such as
@@ -136,7 +150,25 @@ class WindowsEventProvider:
         self.limit_per_channel = limit_per_channel
         self.max_backlog_per_channel = max_backlog_per_channel
         self.state_path = None if state_path is None else Path(state_path)
+        # Values other components keep in the same state file.
+        self._extras: dict[str, Any] = {}
         self._bookmarks: dict[str, int] = self._load_bookmarks()
+
+    def saved_state(self, name: str) -> object:
+        """Return a value another component stored with the bookmarks."""
+
+        return self._extras.get(name)
+
+    def commit(self, extras: dict[str, Any] | None = None) -> None:
+        """Persist the bookmarks of every event returned so far.
+
+        ``extras`` are stored in the same file and returned by ``saved_state``
+        in the next process. Without a ``state_path`` this does nothing.
+        """
+
+        if extras:
+            self._extras.update(extras)
+        self._save_bookmarks()
 
     def events(self) -> list[EventRecord]:
         """Return Windows events that have not been returned before.
@@ -164,7 +196,6 @@ class WindowsEventProvider:
                 records.extend(self._read_new_events(win32evtlog, handle, flags, channel))
             finally:
                 win32evtlog.CloseEventLog(handle)
-        self._save_bookmarks()
         return records
 
     def _read_new_events(
@@ -237,8 +268,14 @@ class WindowsEventProvider:
         if self.state_path is None or not self.state_path.exists():
             return {}
         try:
-            payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-            return {str(name): int(value) for name, value in dict(payload["channels"]).items()}
+            payload = dict(json.loads(self.state_path.read_text(encoding="utf-8")))
+            bookmarks = {str(name): int(value) for name, value in dict(payload["channels"]).items()}
+            self._extras = {
+                str(key): value
+                for key, value in payload.items()
+                if key not in {"schema_version", "channels"}
+            }
+            return bookmarks
         except (OSError, ValueError, KeyError, TypeError) as exc:
             # Start again from the recent-events window rather than trusting a
             # damaged bookmark.
@@ -251,7 +288,11 @@ class WindowsEventProvider:
     def _save_bookmarks(self) -> None:
         if self.state_path is None:
             return
-        payload = json.dumps({"schema_version": 1, "channels": self._bookmarks}, sort_keys=True)
+        payload = json.dumps(
+            {**self._extras, "schema_version": 1, "channels": self._bookmarks},
+            sort_keys=True,
+            default=str,
+        )
         temporary = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -290,6 +331,7 @@ class EventAnalyzer:
     LOG_CLEARED = 1102
     SERVICE_EVENTS: ClassVar[frozenset[int]] = frozenset({7034, 7035, 7036, 7040, 7045})
     MAX_REMEMBERED_FAILED_LOGONS = 10000
+    _FAILED_LOGON_STATE = "recent_failed_logons"
 
     def __init__(
         self,
@@ -306,8 +348,11 @@ class EventAnalyzer:
         self.failed_login_burst_threshold = failed_login_burst_threshold
         self.failed_login_burst_window = timedelta(minutes=failed_login_burst_window_minutes)
         # Failed logons seen in earlier polls, keyed by event identity, so a
-        # burst that straddles two polls is still counted as one burst.
-        self._recent_failed_logons: dict[tuple[str, str, int], EventRecord] = {}
+        # burst that straddles two polls is still counted as one burst. A
+        # stateful provider carries them over to the next process as well.
+        self._recent_failed_logons: dict[tuple[str, str, int], EventRecord] = (
+            self._restore_failed_logons()
+        )
         self.critical_keywords = {
             item.lower()
             for item in (
@@ -349,6 +394,42 @@ class EventAnalyzer:
         candidates, active_groups = self._failed_login_candidates(events)
         findings.extend(self._detect_failed_login_bursts(candidates, active_groups=active_groups))
         return findings
+
+    def commit(self) -> None:
+        """Persist the read position and recent failed logons.
+
+        Call this once the findings of ``analyze`` have been delivered. With a
+        provider that keeps no state between runs this does nothing.
+        """
+
+        if isinstance(self.provider, StatefulEventProvider):
+            self.provider.commit(
+                {
+                    self._FAILED_LOGON_STATE: [
+                        asdict(event) for event in self._recent_failed_logons.values()
+                    ]
+                }
+            )
+
+    def _restore_failed_logons(self) -> dict[tuple[str, str, int], EventRecord]:
+        """Reload failed logons that an earlier run remembered."""
+
+        if not isinstance(self.provider, StatefulEventProvider):
+            return {}
+        saved = self.provider.saved_state(self._FAILED_LOGON_STATE)
+        if not isinstance(saved, list):
+            return {}
+        restored: dict[tuple[str, str, int], EventRecord] = {}
+        for item in saved:
+            try:
+                event = JsonEventProvider.record_from_dict(dict(item))
+            except (KeyError, TypeError, ValueError):
+                LOGGER.warning("event_state_entry_ignored", extra={"entry": str(item)[:200]})
+                continue
+            identity = self._event_identity(event)
+            if identity is not None and self._parse_timestamp(event.timestamp) is not None:
+                restored[identity] = event
+        return restored
 
     def _analyze_event(self, event: EventRecord) -> list[EventFinding]:
         checks = [

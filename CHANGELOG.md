@@ -26,13 +26,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Windows event reading no longer skips or repeats events.** Each poll re-read the newest 200
   records per channel. The reader now keeps a per-channel bookmark (optionally persisted with
   `--event-state-file` / `event_analyzer.state_file`), returns only newer records, detects a cleared
-  log, and logs `event_log_gap` when records were lost. Failed-logon bursts are still detected when
-  they straddle two polls. Channels the legacy API cannot read are skipped with a warning instead of
-  silently reading the Application log.
+  log, and logs `event_log_gap` when records were lost. Bookmarks are saved only after every alert
+  of the run was delivered, so a run whose alerts failed reads the same events again next time.
+  Failed-logon bursts are still detected when they straddle two polls, including separate
+  `monitor --once` runs, because recent failed logons are kept in the same state file. Single
+  failed logons and bursts are deduplicated per host (bursts per user and source), so a
+  password-guessing run produces one alert per window instead of one per attempt. Channels the
+  legacy API cannot read are skipped with a warning instead of silently reading the Application log.
+- **A backend error of any kind no longer stops the run.** Unexpected exceptions from an alert
+  backend are treated like delivery failures, and the webhook renders values that plain JSON
+  cannot encode (paths, timestamps) as text, as the alert file does.
 - **`anomalous_registry_modification.yml` now matches autorun and AppLocker changes.** The rule
   required a key path and a value name from one shared list, so `Run`/`RunOnce` and `SrpV2` entries,
-  whose value names are arbitrary, never matched. Keys are now paired with their own value names.
-  The approved-account filter matches exactly instead of by substring. The live-fire evidence in
+  whose value names are arbitrary, never matched. Keys are now paired with their own value names,
+  matched exactly so that `DelayedAutostart` or `DhcpNameServer` do not fire the rule.
+  The approved-account filter matches exactly instead of by substring. `verify` names unsigned
+  versions as such, so a baseline created without a key is not mistaken for tampering. The live-fire evidence in
   `docs/cvp/live-fire-evidence.md` predates this change; its `VenueBilling\UpdateUrl` stimulus still
   matches the rule, but the run has not been repeated.
 

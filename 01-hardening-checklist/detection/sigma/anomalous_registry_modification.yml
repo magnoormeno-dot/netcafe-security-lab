@@ -44,26 +44,26 @@ detection:
   # redirect, or repoint something are watched.
   change_service_config:
     ObjectName|contains: '\System\CurrentControlSet\Services\'
-    ObjectValueName|contains:
+    ObjectValueName:
       - 'ImagePath'
       - 'Start'
   change_defender_policy:
     ObjectName|contains: '\Software\Policies\Microsoft\Windows Defender'
-    ObjectValueName|contains:
+    ObjectValueName:
       - 'DisableAntiSpyware'
       - 'DisableRealtimeMonitoring'
   change_powershell_logging:
     ObjectName|contains: '\Software\Policies\Microsoft\Windows\PowerShell'
-    ObjectValueName|contains: 'EnableScriptBlockLogging'
+    ObjectValueName: 'EnableScriptBlockLogging'
   change_proxy_config:
     ObjectName|contains: '\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-    ObjectValueName|contains: 'ProxyServer'
+    ObjectValueName: 'ProxyServer'
   change_dns_config:
     ObjectName|contains: '\System\CurrentControlSet\Services\Tcpip'
-    ObjectValueName|contains: 'NameServer'
+    ObjectValueName: 'NameServer'
   change_billing_config:
     ObjectName|contains: '\Software\VenueBilling'
-    ObjectValueName|contains:
+    ObjectValueName:
       - 'ServerAddress'
       - 'UpdateUrl'
   # Local tuning warning:

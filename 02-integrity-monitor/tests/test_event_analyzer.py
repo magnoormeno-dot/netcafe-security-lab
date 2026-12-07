@@ -337,13 +337,81 @@ def test_windows_event_provider_persists_bookmarks(
     log.records["Security"] = [1, 2, 3]
     log.install(monkeypatch)
 
-    WindowsEventProvider(channels=["Security"], state_path=state).events()
+    first = WindowsEventProvider(channels=["Security"], state_path=state)
+    first.events()
+    first.commit()
     log.records["Security"].append(4)
     # A new process picks up where the previous one stopped.
-    resumed = WindowsEventProvider(channels=["Security"], state_path=state).events()
+    resumed = WindowsEventProvider(channels=["Security"], state_path=state)
+    new_events = resumed.events()
+    resumed.commit()
 
-    assert record_numbers(resumed) == [4]
+    assert record_numbers(new_events) == [4]
     assert json.loads(state.read_text(encoding="utf-8"))["channels"] == {"Security": 4}
+
+
+def test_windows_event_provider_keeps_bookmarks_until_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state = tmp_path / "events.json"
+    log = FakeWin32Log()
+    log.records["Security"] = [1, 2, 3]
+    log.install(monkeypatch)
+    WindowsEventProvider(channels=["Security"], state_path=state).commit()
+
+    # A run that reads but stops before its alerts are delivered commits nothing.
+    WindowsEventProvider(channels=["Security"], state_path=state).events()
+    retried = WindowsEventProvider(channels=["Security"], state_path=state).events()
+
+    assert record_numbers(retried) == [1, 2, 3]
+
+
+def test_event_analyzer_detects_burst_split_across_processes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state = tmp_path / "events.json"
+    log = FakeWin32Log()
+    log.records["Security"] = [1, 2, 3]
+    log.install(monkeypatch)
+
+    def run_once() -> list[EventFinding]:
+        # Each scheduled `monitor --once` run is a new process.
+        provider = WindowsEventProvider(channels=["Security"], state_path=state)
+        analyzer = EventAnalyzer(provider=provider, failed_login_burst_threshold=5)
+        findings = analyzer.analyze()
+        analyzer.commit()
+        return [item for item in findings if item.rule_id == "event.failed_logon_burst"]
+
+    first = run_once()
+    log.records["Security"].extend([4, 5])
+    second = run_once()
+
+    assert first == []
+    assert len(second) == 1
+    assert second[0].evidence["count"] == 5
+
+
+def test_event_analyzer_ignores_damaged_failed_logon_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state = tmp_path / "events.json"
+    state.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "channels": {"Security": 3},
+                "recent_failed_logons": [{"no_event_id": True}, "junk"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    log = FakeWin32Log()
+    log.records["Security"] = [1, 2, 3]
+    log.install(monkeypatch)
+
+    analyzer = EventAnalyzer(provider=WindowsEventProvider(channels=["Security"], state_path=state))
+
+    assert analyzer._recent_failed_logons == {}
 
 
 def test_windows_event_provider_ignores_damaged_state(
