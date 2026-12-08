@@ -49,7 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which has failed since pySigma 2.0: sigma-cli 4.x requires it, but `pySigma-backend-opensearch`
   2.0.3 still requires pySigma below 2.0. Both now install from the hash-pinned
   `04-validation-lab/config/sigma-requirements.txt` (sigma-cli 3.0.2, pySigma 1.3.3, both backends
-  2.0.3), the stack behind the committed evidence. CI downloads YARA 4.5.5 instead of the latest
+  2.0.3), the stack behind the committed evidence. Every dependency in the lock is held at its
+  2026-06-04 version, because pyparsing 3.3.3 makes pySigma 1.3.3 fail on every rule. A failed
+  conversion now reports sigma-cli's last output line instead of its progress message, so the
+  report shows the actual error. CI downloads YARA 4.5.5 instead of the latest
   release and checks the zip and `yara64.exe` against `config/versions.psd1`, which now records the
   zip hash. The weekly scheduled run still takes the newest compatible Sigma stack and the latest
   YARA, so upstream drift shows up there instead of on pull requests.

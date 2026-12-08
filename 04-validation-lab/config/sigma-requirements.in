@@ -6,8 +6,13 @@
 # `sigma plugin install opensearch` is not used: it fails instead of resolving when the
 # installed pySigma is too new for the backend.
 #
-# After changing a pin, regenerate the lock from the repo root:
-#   uv pip compile --universal --python-version 3.10 --generate-hashes 04-validation-lab/config/sigma-requirements.in -o 04-validation-lab/config/sigma-requirements.txt
+# The lock also holds every dependency at the version PyPI offered on the evidence date
+# (--exclude-newer). Newer dependencies are not safe for these pins: pyparsing 3.3.3
+# (2026-09) makes pySigma 1.3.3 fail on every rule with "TypeError: 'str' object is not
+# callable" in sigma/conditions.py.
+#
+# After changing a pin, regenerate the lock from the repo root, moving the date along:
+#   uv pip compile --universal --python-version 3.10 --generate-hashes --exclude-newer 2026-06-05 04-validation-lab/config/sigma-requirements.in -o 04-validation-lab/config/sigma-requirements.txt
 sigma-cli==3.0.2
 pySigma==1.3.3
 pySigma-backend-opensearch==2.0.3

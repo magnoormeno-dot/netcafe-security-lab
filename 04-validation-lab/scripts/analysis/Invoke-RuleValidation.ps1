@@ -81,7 +81,13 @@ if (-not $sigmaCmd) {
         # (it would flip to $false on any stderr write); judge success by the native exit code only.
         $out = & $sigmaCmd convert -t $SigmaTarget -p $Pipeline --disable-pipeline-check $f.FullName 2>&1
         $ok = ($LASTEXITCODE -eq 0)
-        $msg = if ($ok) { 'converted' } else { (($out | Out-String).Trim() -split "`n" | Select-Object -First 2) -join ' ' }
+        $msg = 'converted'
+        if (-not $ok) {
+            # sigma-cli prints the actual error (its own message or a Python exception) last, after the
+            # "Parsing Sigma rules" progress line on stderr. Keep that last line so the report says what broke.
+            $lines = @($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -and $_ -notmatch '^Parsing Sigma rules' })
+            $msg = if ($lines.Count) { "exit $($LASTEXITCODE): $($lines[-1])" } else { "exit $($LASTEXITCODE)" }
+        }
         $results += [pscustomobject]@{ kind='sigma'; rule=$f.Name; ok=$ok; detail=$msg }
         Write-Host ("  {0} {1}" -f $(if($ok){'[ OK ]'}else{'[FAIL]'}), $f.Name) -ForegroundColor $(if($ok){'Green'}else{'Red'})
         if (-not $ok) { Write-Host ("        $msg") -ForegroundColor DarkYellow }
