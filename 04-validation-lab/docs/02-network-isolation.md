@@ -1,92 +1,92 @@
-# 网络隔离(最关键)—— 设计、原理与验证
+# Network Isolation (the Most Important Part): Design, Rationale, and Verification
 
-隔离是整个环境合规的**根本**。本文说明为什么这样设计、如何确认隔离真的生效。
+Isolation is the **foundation** of the whole environment's compliance. This document explains why it is designed this way and how to confirm that isolation really works.
 
-## 1. 为什么用 Hyper-V 的 Private 交换机
+## 1. Why a Hyper-V Private Switch
 
-你原计划用 VirtualBox 的 "Internal Network"(VM 之间互通、连宿主都碰不到)。在 Hyper-V 上的**等价且更严格**选项是 **Private 虚拟交换机**:
+The original plan used VirtualBox's "Internal Network" (VMs reach each other but not even the host). The **equivalent, and stricter,** option in Hyper-V is the **Private virtual switch**:
 
-| Hyper-V 交换机类型 | VM↔VM | VM↔宿主 | VM↔外网 | 用于本实验 |
+| Hyper-V switch type | VM↔VM | VM↔host | VM↔internet | Used in this lab |
 |---|:--:|:--:|:--:|:--:|
-| **Private** | ✅ | ❌ | ❌ | ✅ **就用这个** |
-| Internal | ✅ | ✅(宿主多一块 vNIC) | ❌ | ❌ 比需要的弱 |
-| External | ✅ | ✅ | ✅ | ❌ **严禁** |
+| **Private** | ✅ | ❌ | ❌ | ✅ **Use this one** |
+| Internal | ✅ | ✅ (the host gets an extra vNIC) | ❌ | ❌ Weaker than needed |
+| External | ✅ | ✅ | ✅ | ❌ **Forbidden** |
 
-**关键机制**:创建 Private 交换机时,Hyper-V **不会**在宿主机上生成 `vEthernet` 虚拟网卡。也就是说,宿主机的网络协议栈里**根本不存在**通往 `10.10.10.0/24` 的接口 —— 不是"有接口但被防火墙挡住",而是"接口压根不存在"。这是比 host-only/防火墙规则更强的隔离。
+**Key mechanism**: when a Private switch is created, Hyper-V does **not** create a `vEthernet` adapter on the host. In other words, the host's network stack **has no interface at all** into `10.10.10.0/24`. It is not "an interface blocked by the firewall" but "no interface in the first place". That is stronger isolation than host-only networking or firewall rules.
 
-## 2. 地址规划(静态,无网关无 DNS)
+## 2. Address Plan (static, no gateway, no DNS)
 
-| 主机 | 角色 | IP | 备注 |
+| Host | Role | IP | Notes |
 |---|---|---|---|
-| CSL-Wazuh | Wazuh SIEM / 日志汇聚 | 10.10.10.10 | Ubuntu |
-| CSL-Server | 管理/收银节点 + WEF 收集器 | 10.10.10.20 | Windows Server |
-| CSL-Client01 | 网吧客户终端 | 10.10.10.31 | Windows 11 |
-| CSL-Client02 | 网吧客户终端 | 10.10.10.32 | Windows 11 |
+| CSL-Wazuh | Wazuh SIEM / log aggregation | 10.10.10.10 | Ubuntu |
+| CSL-Server | Management/billing node + WEF collector | 10.10.10.20 | Windows Server |
+| CSL-Client01 | Internet café client | 10.10.10.31 | Windows 11 |
+| CSL-Client02 | Internet café client | 10.10.10.32 | Windows 11 |
 
-- 网段 `10.10.10.0/24`,掩码 `255.255.255.0`。
-- **刻意不配默认网关、不配 DNS**:即使将来误接了上行链路,没有网关也出不去——多一道保险。
-- 无 DHCP:每台手动静态 IP(Windows 用 `guest\Set-StaticIP.ps1`,Ubuntu 用 netplan,见 wazuh 脚本顶部)。
-  - (可选)若想要 DHCP,可在 Ubuntu 上装 `dnsmasq` 只做 DHCP、不做转发——但静态更简单可控。
-- **域模式的 DNS 例外**:启用域后,域成员(CSL-Client01/02)与域控自身的 DNS 需指向域控
-  10.10.10.20 的内部 AD DNS。该 DNS **无转发器、无根提示**,只解析 `cafesec.lab`、绝不向外递归——
-  网络层本就无出口,故仍**完全气隙**。配置:`Set-StaticIP.ps1 -DnsServer 10.10.10.20`;
-  域控自身由 `domain\Set-DcDnsAirgap.ps1` 锁死。CSL-Wazuh(Linux)不加域,保持无 DNS。详见 `03-domain-and-wef.md`。
+- Subnet `10.10.10.0/24`, mask `255.255.255.0`.
+- **No default gateway and no DNS, on purpose**: even if an uplink were attached by mistake later, without a gateway nothing gets out. One more safeguard.
+- No DHCP: every machine gets a static IP by hand (Windows with `guest\Set-StaticIP.ps1`, Ubuntu with netplan; see the top of the wazuh script).
+  - (Optional) If you want DHCP, install `dnsmasq` on Ubuntu for DHCP only, with no forwarding; but static addressing is simpler and easier to control.
+- **DNS exception in domain mode**: with the domain enabled, the domain members (CSL-Client01/02) and the DC itself must point DNS at the DC's
+  internal AD DNS at 10.10.10.20. That DNS has **no forwarders and no root hints**; it resolves only `cafesec.lab` and never recurses outward.
+  The network layer has no exit anyway, so the lab stays **fully air-gapped**. Configure it with `Set-StaticIP.ps1 -DnsServer 10.10.10.20`;
+  the DC itself is locked down by `domain\Set-DcDnsAirgap.ps1`. CSL-Wazuh (Linux) is not joined to the domain and keeps no DNS. Details in `03-domain-and-wef.md`.
 
-## 3. 两阶段搭建(务必理解)
+## 3. Two-Phase Build (make sure you understand this)
 
-矛盾点:**隔离网无法联网**,但装系统更新、Wazuh、agent、工具又**需要**联网。解决办法是分两阶段:
+The tension: **the isolated network has no internet**, yet installing OS updates, Wazuh, agents, and tools **needs** it. The answer is two phases:
 
 ```
-阶段一  PROVISIONING(临时联网)
-  ├─ 可临时给 VM 接一个 External/NAT 交换机
-  ├─ 装好 OS、打补丁、装 Sysmon/Wazuh/agent/Python/YARA、下载规则
-  └─ 下载好 docs\downloads.md 里的所有东西
+Phase one  PROVISIONING (temporarily online)
+  ├─ Temporarily attach the VMs to an External/NAT switch
+  ├─ Install the OS, patch, install Sysmon/Wazuh/agent/Python/YARA, download rules
+  └─ Download everything listed in docs\downloads.md
 
-        ↓ 切换网卡 ↓
+        ↓ switch the NICs ↓
 
-阶段二  LOCKED-DOWN(完全隔离)  ← 研究只能在此阶段进行
-  ├─ 把每台 VM 的网卡【改接】到 CafeSec-Isolated (Private)
+Phase two  LOCKED-DOWN (fully isolated)  ← research happens only in this phase
+  ├─ [Reattach] every VM's NIC to CafeSec-Isolated (Private)
   │     Connect-VMNetworkAdapter -VMName CSL-Client01 -SwitchName CafeSec-Isolated
-  ├─ 运行 04-Verify-Isolation.ps1(宿主侧)
-  ├─ 在各 Windows VM 内运行 guest\Test-GuestIsolation.ps1(客户机侧)
-  └─ 两侧全 PASS → 合规,可开始研究
+  ├─ Run 04-Verify-Isolation.ps1 (host side)
+  ├─ Run guest\Test-GuestIsolation.ps1 inside each Windows VM (guest side)
+  └─ Both sides PASS → compliant; research can begin
 ```
 
-> 之后所有攻击模拟由你本人在**阶段二**手动进行 —— 不在本搭建任务范围内。
-> 断网后还要装东西?用 `Copy-VMFile` 或数据 ISO 注入(见 docs\downloads.md)。
+> All attack simulation afterwards is done by hand by you in **phase two**; it is outside the scope of this setup.
+> Need to install something after going offline? Inject it with `Copy-VMFile` or a data ISO (see docs\downloads.md).
 
-## 4. 如何确认隔离真的生效
+## 4. How to Confirm Isolation Really Works
 
-### 宿主侧(运行 `scripts\04-Verify-Isolation.ps1`)
-逐项检查并给出 PASS/FAIL:
-1. 交换机类型 = `Private`
-2. 交换机未绑定任何物理网卡(无外部上行链路)
-3. 宿主**没有**该交换机的 `vEthernet` 网卡
-4. 宿主路由表**没有** `10.10.10.0/24` 的路由
-5. 所有 CSL VM 的网卡都接在隔离交换机上(无"漏接")
+### Host side (run `scripts\04-Verify-Isolation.ps1`)
+Checks each item and reports PASS/FAIL:
+1. Switch type = `Private`
+2. The switch is not bound to any physical NIC (no external uplink)
+3. The host has **no** `vEthernet` adapter for this switch
+4. The host routing table has **no** route to `10.10.10.0/24`
+5. Every CSL VM's NIC is attached to the isolated switch (none "leaked" elsewhere)
 
-手动佐证:
+Manual corroboration:
 ```powershell
 Get-VMSwitch CafeSec-Isolated | fl Name,SwitchType,NetAdapterInterfaceDescription
-Get-NetAdapter | Where-Object Name -like '*CafeSec*'   # 期望:无输出
-Get-NetRoute -DestinationPrefix 10.10.10.0/24          # 期望:无输出
+Get-NetAdapter | Where-Object Name -like '*CafeSec*'   # expected: no output
+Get-NetRoute -DestinationPrefix 10.10.10.0/24          # expected: no output
 ```
 
-### 客户机侧(在 VM 内运行 `scripts\guest\Test-GuestIsolation.ps1`)
-期望结果:
-| 测试 | 期望 | 含义 |
+### Guest side (run `scripts\guest\Test-GuestIsolation.ps1` inside a VM)
+Expected results:
+| Test | Expected | Meaning |
 |---|---|---|
-| ping 10.10.10.10 (peer) | ✅ 通 | VM 间能通信(日志收集需要) |
-| ping 1.1.1.1 / 8.8.8.8 | ❌ 不通 | 出不了外网 |
-| 解析 www.microsoft.com | ❌ 失败 | 无 DNS、无出口 |
-| ping 192.168.x.1 / 10.0.0.1 | ❌ 不通 | 碰不到真实家用/企业 LAN |
-| 默认网关 | ❌ 不存在 | 三层也出不去 |
-| TCP 443 → 公网 | ❌ 失败 | 应用层也出不去 |
+| ping 10.10.10.10 (peer) | ✅ reachable | VMs can talk to each other (needed for log collection) |
+| ping 1.1.1.1 / 8.8.8.8 | ❌ unreachable | No internet access |
+| resolve www.microsoft.com | ❌ fails | No DNS, no exit |
+| ping 192.168.x.1 / 10.0.0.1 | ❌ unreachable | The real home/office LAN cannot be reached |
+| Default gateway | ❌ absent | No way out at layer 3 either |
+| TCP 443 → internet | ❌ fails | No way out at the application layer either |
 
-**任何"本应失败却成功"的项 = 隔离破裂**,立即停用环境排查(多半是某台 VM 还连着 External/NAT 交换机没切回来)。
+**Any item that "should fail but succeeds" = isolation is broken.** Take the environment out of use at once and investigate (most likely a VM is still attached to an External/NAT switch that was never switched back).
 
-## 5. 常见隔离破口排查
-- VM 还接着阶段一的 External/NAT 交换机 → `Get-VMNetworkAdapter * | ft VMName,SwitchName`,把非隔离的都 `Connect-VMNetworkAdapter` 改回。
-- VM 有第二块网卡 → 移除多余网卡 `Remove-VMNetworkAdapter`。
-- 误建成 Internal/External 交换机 → `Remove-VMSwitch` 后用 `02-New-IsolatedSwitch.ps1` 重建为 Private。
-- 客户机配了默认网关 → 重跑 `Set-StaticIP.ps1`(它会清网关)。
+## 5. Troubleshooting Common Isolation Breaches
+- A VM is still attached to the phase-one External/NAT switch → `Get-VMNetworkAdapter * | ft VMName,SwitchName`, then `Connect-VMNetworkAdapter` every non-isolated one back.
+- A VM has a second NIC → remove the extra NIC with `Remove-VMNetworkAdapter`.
+- The switch was created as Internal/External by mistake → `Remove-VMSwitch`, then recreate it as Private with `02-New-IsolatedSwitch.ps1`.
+- A client has a default gateway configured → rerun `Set-StaticIP.ps1` (it clears the gateway).

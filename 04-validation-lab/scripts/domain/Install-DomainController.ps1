@@ -1,74 +1,74 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  【在 CSL-Server (10.10.10.20) 上运行】把本机提升为新林 cafesec.lab 的首个域控制器(DC),
-  并安装 AD 集成 DNS。完成后自动重启。
+  [Run on CSL-Server (10.10.10.20)] Promotes this machine to the first domain controller (DC) of the new forest cafesec.lab,
+  and installs AD-integrated DNS. Reboots automatically when done.
 .DESCRIPTION
-  为什么要域:工作组(非域)机器间的【源发起型 WEF 走 Kerberos 无法工作】。建立域后:
-    * WEF 源 -> 收集器走 Kerberos(HTTP/5985)原生生效,无需证书。
-    * Sysmon / 审核策略 / WEF 订阅可由 GPO 统一下发(对应第五步的 GPO 要求)。
+  Why a domain: [source-initiated WEF over Kerberos does not work] between workgroup (non-domain) machines. With a domain:
+    * WEF source -> collector uses Kerberos (HTTP/5985) natively, no certificates needed.
+    * Sysmon / audit policy / WEF subscriptions can be pushed centrally by GPO (the GPO requirement in step five).
 
-  气隙保持:DC 会运行 AD 集成 DNS,仅解析内部域 cafesec.lab。
-  本脚本【不】配置任何 DNS 转发器;提升并重启后,再运行 Set-DcDnsAirgap.ps1
-  清空根提示(root hints),确保 DNS 绝不尝试向外递归 —— 网络层本就无出口,这是纵深防御。
+  Air gap kept: the DC runs AD-integrated DNS that resolves only the internal domain cafesec.lab.
+  This script configures [no] DNS forwarders; after promotion and reboot, run Set-DcDnsAirgap.ps1
+  to clear the root hints, so DNS never tries to recurse outward. The network layer has no exit anyway; this is defence in depth.
 
-  前置条件(务必先满足):
-    * 本机已设静态 IP 10.10.10.20/24、无默认网关(guest\Set-StaticIP.ps1)。
-    * 本机【主机名】已改为 CSL-Server 并重启过一次(域控提升前应先定好计算机名)。
-    * 本机的首选 DNS 指向自身(脚本会自动设为 127.0.0.1)。
+  Preconditions (meet these first):
+    * This machine has the static IP 10.10.10.20/24 and no default gateway (guest\Set-StaticIP.ps1).
+    * This machine's [host name] is already CSL-Server and it has rebooted once (settle the computer name before DC promotion).
+    * This machine's preferred DNS points at itself (the script sets it to 127.0.0.1).
 .PARAMETER DomainName
-  新林的 FQDN,默认 cafesec.lab(纯内部域,不与任何真实域冲突)。
+  FQDN of the new forest, default cafesec.lab (an internal-only domain that does not collide with any real domain).
 .PARAMETER NetbiosName
-  NetBIOS 域名,默认 CAFESEC。
+  NetBIOS domain name, default CAFESEC.
 .PARAMETER SafeModePassword
-  DSRM(目录服务还原模式)管理员密码。必填,SecureString。请妥善保存。
+  DSRM (Directory Services Restore Mode) administrator password. Required, SecureString. Keep it safe.
 .EXAMPLE
-  $dsrm = Read-Host -AsSecureString "设置 DSRM 密码"
+  $dsrm = Read-Host -AsSecureString "Set the DSRM password"
   .\Install-DomainController.ps1 -SafeModePassword $dsrm
 .NOTES
-  需要管理员。提升过程会【自动重启】。重启后:
-    1) 运行 Set-DcDnsAirgap.ps1(清根提示/确认无转发器)。
-    2) 运行 ..\guest\Configure-WEC-Collector.ps1(配置 WEF 收集器)。
-    3) 运行 New-WefGpo.ps1(下发 WEF/审核策略 GPO)。
-  Windows Server 评估版可正常充当 DC。
+  Needs administrator. Promotion [reboots automatically]. After the reboot:
+    1) Run Set-DcDnsAirgap.ps1 (clears root hints / confirms no forwarders).
+    2) Run ..\guest\Configure-WEC-Collector.ps1 (configures the WEF collector).
+    3) Run New-WefGpo.ps1 (pushes the WEF / audit policy GPO).
+  A Windows Server evaluation edition works fine as a DC.
 #>
 [CmdletBinding()]
 param(
     [string]$DomainName  = 'cafesec.lab',
     [string]$NetbiosName = 'CAFESEC',
     [Parameter(Mandatory)][System.Security.SecureString]$SafeModePassword,
-    [string]$InterfaceAlias    # 多网卡时显式指定隔离网卡
+    [string]$InterfaceAlias    # Name the isolated NIC explicitly when there are several NICs
 )
 . "$PSScriptRoot\..\lib\Common.ps1"
 Assert-Admin
 
-Write-Step "提升为域控制器: 新林 $DomainName ($NetbiosName)"
+Write-Step "Promoting to domain controller: new forest $DomainName ($NetbiosName)"
 
-# 0) 校验静态 IP(域控必须固定为 10.10.10.20;其它脚本都硬编码该地址)。不满足直接中止,避免装错地址。
+# 0) Check the static IP (the DC must be 10.10.10.20; other scripts hard-code that address). Abort if not, to avoid installing on the wrong address.
 $ipOk = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object IPAddress -eq '10.10.10.20'
-if (-not $ipOk) { Write-Fail "未检测到本机 IPv4 = 10.10.10.20。请先运行 guest\Set-StaticIP.ps1 -IPAddress 10.10.10.20 -DnsServer 127.0.0.1 后重试。"; return }
+if (-not $ipOk) { Write-Fail "This machine's IPv4 is not 10.10.10.20. Run guest\Set-StaticIP.ps1 -IPAddress 10.10.10.20 -DnsServer 127.0.0.1 first, then retry."; return }
 
-# 1) 首选 DNS 指向自身。多块 Up 网卡可能意味着还挂着外联网卡(气隙隐患):
-#    要么用 -InterfaceAlias 指定隔离网卡,要么中止 —— 绝不在不确定的网卡布局下提升域控(不可逆)。
+# 1) Point the preferred DNS at itself. Several Up NICs may mean an outbound NIC is still attached (an air-gap risk):
+#    either name the isolated NIC with -InterfaceAlias or abort; never promote a DC (irreversible) with an uncertain NIC layout.
 if ($InterfaceAlias) {
     $nic = Get-NetAdapter -Name $InterfaceAlias -ErrorAction Stop
 } else {
     $cands = @(Get-NetAdapter -Physical | Where-Object Status -eq 'Up')
-    if ($cands.Count -eq 0) { Write-Fail "未找到 Up 状态的物理网卡。"; return }
-    if ($cands.Count -gt 1) { Write-Fail "检测到 $($cands.Count) 块 Up 网卡:$($cands.Name -join ', ')。请先移除多余网卡,或用 -InterfaceAlias 指定隔离网卡。"; return }
+    if ($cands.Count -eq 0) { Write-Fail "No physical NIC in the Up state was found."; return }
+    if ($cands.Count -gt 1) { Write-Fail "Found $($cands.Count) Up NICs: $($cands.Name -join ', '). Remove the extra NICs first, or name the isolated NIC with -InterfaceAlias."; return }
     $nic = $cands[0]
 }
 Set-DnsClientServerAddress -InterfaceIndex $nic.ifIndex -ServerAddresses '127.0.0.1'
-Write-Ok "已将本机首选 DNS 设为 127.0.0.1(域控自身)。"
+Write-Ok "Set this machine's preferred DNS to 127.0.0.1 (the DC itself)."
 
-# 2) 安装 AD DS + DNS 角色
-Write-Step "安装 AD DS / DNS 角色"
+# 2) Install the AD DS + DNS roles
+Write-Step "Installing the AD DS / DNS roles"
 $feat = Install-WindowsFeature -Name AD-Domain-Services, DNS -IncludeManagementTools
-if (-not $feat.Success) { Write-Fail "角色安装失败,终止。"; return }
-Write-Ok "AD-Domain-Services + DNS 角色已安装。"
+if (-not $feat.Success) { Write-Fail "Role installation failed; stopping."; return }
+Write-Ok "AD-Domain-Services + DNS roles installed."
 
-# 3) 提升为新林首个域控(含 AD 集成 DNS)。完成后自动重启。
-Write-Step "Install-ADDSForest(将自动重启)"
+# 3) Promote to the first DC of the new forest (with AD-integrated DNS). Reboots automatically when done.
+Write-Step "Install-ADDSForest (will reboot automatically)"
 Import-Module ADDSDeployment
 Install-ADDSForest `
     -DomainName $DomainName `
@@ -81,5 +81,5 @@ Install-ADDSForest `
     -Force `
     -NoRebootOnCompletion:$false
 
-# 注:Install-ADDSForest 成功后会自行重启,以下提示通常不会显示。
-Write-Host "若未自动重启,请手动重启。重启后依次运行: Set-DcDnsAirgap.ps1 -> ..\guest\Configure-WEC-Collector.ps1 -> New-WefGpo.ps1" -ForegroundColor Gray
+# Note: Install-ADDSForest reboots by itself on success, so the hint below is usually never shown.
+Write-Host "If it did not reboot automatically, reboot by hand. After the reboot run, in order: Set-DcDnsAirgap.ps1 -> ..\guest\Configure-WEC-Collector.ps1 -> New-WefGpo.ps1" -ForegroundColor Gray

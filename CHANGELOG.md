@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `baseline list` prints a `signature=` column (`valid`, `invalid`, `unsigned`, `unverifiable`).
 - The example configs no longer list `Microsoft-Windows-PowerShell/Operational`, which the event
   reader cannot read.
+- `04-validation-lab` is now in English: the README, docs, configs, script comments, and script
+  messages. Only comments and strings changed; no script logic did. The scripts still match the
+  Chinese Windows "already a member" message when adding NETWORK SERVICE to Event Log Readers.
+  `docs/06-build-walkthrough.md` is now the English walkthrough and keeps the M2 install gotchas
+  section that the old English copy lacked; `docs/06-build-walkthrough.en.md` is removed.
 
 ## [0.2.0] - 2026-06-04
 

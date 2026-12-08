@@ -1,63 +1,63 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  把一个【已下载好的工具文件夹】打包成一个 .iso 数据光盘镜像,
-  以便在 Phase 2(断网/隔离)阶段通过 Add-VMDvdDrive 挂载进气隙 VM,
-  完全无需联网即可把防御工具送进虚拟机。纯防御工具,不产生任何网络行为。
+  Packs a [folder of already-downloaded tools] into a .iso data-disc image,
+  so that in Phase 2 (offline/isolated) it can be mounted into an air-gapped VM with Add-VMDvdDrive,
+  getting defensive tools into the VM without any network. A defensive tool only; it makes no network activity.
 
 .DESCRIPTION
-  设计要点(对照 docs\downloads.md 第 39-40 行留下的缺口:此前只提到 oscdimg):
-    * 不依赖 Windows ADK / oscdimg —— 这两者在本宿主上可能并未安装。
-    * 仅使用 Windows 系统【内置】的 IMAPI2 COM 组件:
-        - IMAPI2FS.MsftFileSystemImage  生成文件系统镜像(本脚本用它)
-        - (IMAPI2.MsftDiscFormat2Data 是用来【刻录到物理光盘】的,本脚本不需要,
-           因为我们只是把镜像写成一个 .iso 文件,不烧盘)
-    * 通过 IFileSystemImage->CreateResultImage() 拿到结果镜像,
-      再把结果的 COM IStream(ImageStream)按块复制到磁盘上的 .iso 文件。
-      由于 PowerShell 不能直接操作 System.Runtime.InteropServices.ComTypes.IStream,
-      这里用 Add-Type 内联编译一个极小的 C# 助手(ISOFile)完成 IStream -> 文件 的复制。
-    * 自动选择同时生成 ISO9660 + Joliet + UDF 文件系统,以支持长文件名、深目录与 >4GB 单文件。
+  Design points (filling the gap left at lines 39-40 of docs\downloads.md, which only mentioned oscdimg):
+    * No dependency on the Windows ADK / oscdimg; neither may be installed on this host.
+    * Uses only the IMAPI2 COM components [built into] Windows:
+        - IMAPI2FS.MsftFileSystemImage  builds the file-system image (used by this script)
+        - (IMAPI2.MsftDiscFormat2Data is for [burning to a physical disc]; this script does not need it,
+           because we only write the image to a .iso file and burn nothing)
+    * IFileSystemImage->CreateResultImage() returns the result image,
+      whose COM IStream (ImageStream) is then copied block by block into the .iso file on disk.
+      Because PowerShell cannot work with System.Runtime.InteropServices.ComTypes.IStream directly,
+      a tiny inline C# helper (ISOFile) compiled with Add-Type does the IStream -> file copy.
+    * ISO9660 + Joliet + UDF file systems are all generated, to support long file names, deep directories, and single files >4GB.
 
-  全程离线、纯本地:本脚本不发起任何网络连接,产物是一个静态 .iso 文件。
-  典型用法:Phase 1 临时联网时把工具下载到 downloads\tools(或任意文件夹),
-  本脚本打成 payload.iso;Phase 2 断网后用 Add-VMDvdDrive 挂到 CSL-Client01,
-  VM 内从光驱把工具拷出来安装。这是 Copy-VMFile(仅 Windows 客户机)之外的通用方式,
-  且对 Linux 客户机(CSL-Wazuh)同样适用。
+  Fully offline and local: this script opens no network connection, and the output is a static .iso file.
+  Typical use: during Phase 1, while temporarily online, download the tools into downloads\tools (or any folder),
+  pack them into payload.iso with this script; in Phase 2, offline, mount it into CSL-Client01 with Add-VMDvdDrive
+  and copy the tools off the disc inside the VM to install them. This is the general-purpose alternative to Copy-VMFile (Windows guests only),
+  and it works for the Linux guest (CSL-Wazuh) too.
 
 .PARAMETER SourceFolder
-  要打包的源文件夹(其【内容】会被放到镜像根目录)。必填。
-  例如 downloads\tools —— 里面的 Sysmon64.exe、yara64.exe、wazuh-agent.msi 等都会进 ISO。
+  Source folder to pack (its [contents] go to the image root). Required.
+  For example downloads\tools: the Sysmon64.exe, yara64.exe, wazuh-agent.msi, etc. inside it all go into the ISO.
 
 .PARAMETER IsoPath
-  输出 .iso 的完整路径。可选;缺省为 <IsoRoot>\payload.iso(IsoRoot 取自 config\lab.psd1)。
-  父目录不存在会自动创建;目标已存在需配合 -Force 才会覆盖。
+  Full path of the output .iso. Optional; defaults to <IsoRoot>\payload.iso (IsoRoot comes from config\lab.psd1).
+  A missing parent directory is created; an existing target is overwritten only with -Force.
 
 .PARAMETER VolumeName
-  光盘卷标(VM 内显示的盘符名称)。可选;缺省 'CAFESEC_PAYLOAD'。
-  ISO9660 卷标上限 32 字符,且会被规整为大写字母/数字/下划线。
+  Disc volume label (the drive name shown inside the VM). Optional; defaults to 'CAFESEC_PAYLOAD'.
+  ISO9660 volume labels are limited to 32 characters and are normalized to uppercase letters, digits, and underscores.
 
 .PARAMETER Force
-  目标 IsoPath 已存在时允许覆盖。
+  Allow overwriting when the target IsoPath already exists.
 
 .EXAMPLE
-  # 1) 打包 downloads\tools 下的所有工具为默认的 <IsoRoot>\payload.iso
+  # 1) Pack every tool under downloads\tools into the default <IsoRoot>\payload.iso
   .\New-PayloadIso.ps1 -SourceFolder ..\downloads\tools
 
 .EXAMPLE
-  # 2) 指定输出路径与卷标,并覆盖已存在的同名 ISO
+  # 2) Set the output path and volume label, and overwrite an existing ISO of the same name
   .\New-PayloadIso.ps1 -SourceFolder E:\CafeSec-Lab\downloads\tools `
       -IsoPath E:\CafeSec-Lab\ISO\payload.iso -VolumeName CAFESEC_TOOLS -Force
 
 .EXAMPLE
-  # 3) 制成后,在【宿主】上把 ISO 挂载进气隙客户机 CSL-Client01(无需联网):
+  # 3) Once built, on the [host], mount the ISO into the air-gapped client CSL-Client01 (no network needed):
   Add-VMDvdDrive -VMName CSL-Client01 -Path E:\CafeSec-Lab\ISO\payload.iso
-  # 之后在 CSL-Client01 内,光盘会出现为只读盘符(如 D:),把工具拷到 C:\CafeSec\ 即可。
-  # 用完卸载光驱(避免占用 / 保持干净):
+  # Inside CSL-Client01 the disc then shows up as a read-only drive (such as D:); copy the tools to C:\CafeSec\.
+  # Remove the DVD drive when done (frees it and keeps things clean):
   #   Get-VMDvdDrive -VMName CSL-Client01 | Where-Object Path -eq 'E:\CafeSec-Lab\ISO\payload.iso' | Remove-VMDvdDrive
 
 .NOTES
-  纯防御实验工具(CafeSec Lab)。仅生成本地静态 .iso 文件,不触网、不刻盘、不执行被打包的内容。
-  兼容 Windows PowerShell 5.1。无需管理员权限(写 ISO 仅需对输出目录有写权限)。
+  A defensive lab tool (CafeSec Lab). Only produces a local static .iso file; no network, no disc burning, never runs the packed content.
+  Compatible with Windows PowerShell 5.1. No administrator needed (writing the ISO only needs write access to the output directory).
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -74,76 +74,76 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# 载入项目公共函数(Write-Step/Ok/Warn2/Fail、Get-LabConfig 等)。
+# Load the project's shared functions (Write-Step/Ok/Warn2/Fail, Get-LabConfig, etc.).
 . "$PSScriptRoot\lib\Common.ps1"
 
 # ---------------------------------------------------------------------------
-# 0) 参数规整与前置校验
+# 0) Normalize parameters and check preconditions
 # ---------------------------------------------------------------------------
-Write-Step "离线 Payload ISO 构建器(IMAPI2,无需 ADK/oscdimg)"
+Write-Step "Offline payload ISO builder (IMAPI2, no ADK/oscdimg needed)"
 
-# 源文件夹必须存在,且必须是目录、且非空(空 ISO 没有意义,通常是路径搞错了)。
+# The source must exist, be a directory, and be non-empty (an empty ISO is pointless and usually means a wrong path).
 $src = (Resolve-Path -LiteralPath $SourceFolder -ErrorAction SilentlyContinue)
-if (-not $src) { throw "源文件夹不存在: $SourceFolder" }
+if (-not $src) { throw "Source folder does not exist: $SourceFolder" }
 $SourceFolder = $src.ProviderPath
 if (-not (Test-Path -LiteralPath $SourceFolder -PathType Container)) {
-    throw "源路径不是文件夹: $SourceFolder (请指向一个目录,其内容会被放进 ISO 根目录)"
+    throw "Source path is not a folder: $SourceFolder (point it at a directory; its contents go to the ISO root)"
 }
 $items = Get-ChildItem -LiteralPath $SourceFolder -Force -ErrorAction SilentlyContinue
 if (-not $items) {
-    throw "源文件夹为空: $SourceFolder —— 没有任何文件可打包。请先把要送进 VM 的工具放进该目录。"
+    throw "Source folder is empty: $SourceFolder. There is nothing to pack. Put the tools you want in the VM into that directory first."
 }
 
-# 缺省 IsoPath:取 config\lab.psd1 的 IsoRoot;若读不到配置则退回源文件夹同级。
+# Default IsoPath: IsoRoot from config\lab.psd1; if the config cannot be read, fall back to next to the source folder.
 if (-not $IsoPath) {
     try {
         $cfg     = Get-LabConfig
         $isoRoot = $cfg.Paths.IsoRoot
     } catch {
-        Write-Warn2 "未能读取 lab.psd1($($_.Exception.Message));改用源文件夹父目录作为输出位置。"
+        Write-Warn2 "Could not read lab.psd1 ($($_.Exception.Message)); using the source folder's parent directory as the output location."
         $isoRoot = Split-Path -Parent $SourceFolder
     }
     $IsoPath = Join-Path $isoRoot 'payload.iso'
 }
-# 强制 .iso 扩展名,避免误写成无扩展名文件。
+# Force the .iso extension so the file is never written without one.
 if ([System.IO.Path]::GetExtension($IsoPath) -ne '.iso') { $IsoPath += '.iso' }
 
-# 确保输出目录存在。
+# Make sure the output directory exists.
 $isoDir = Split-Path -Parent $IsoPath
 if ($isoDir -and -not (Test-Path -LiteralPath $isoDir)) {
     New-Item -ItemType Directory -Path $isoDir -Force | Out-Null
-    Write-Ok "已创建输出目录 $isoDir"
+    Write-Ok "Created output directory $isoDir"
 }
 
-# 覆盖保护。
+# Overwrite protection.
 if (Test-Path -LiteralPath $IsoPath) {
     if (-not $Force) {
-        throw "目标已存在: $IsoPath  (加 -Force 覆盖,或换一个 -IsoPath)"
+        throw "Target already exists: $IsoPath  (add -Force to overwrite, or choose another -IsoPath)"
     }
-    Write-Warn2 "目标已存在,将被覆盖(-Force): $IsoPath"
+    Write-Warn2 "Target already exists and will be overwritten (-Force): $IsoPath"
 }
 
-# 规整卷标:ISO9660 仅允许大写 A-Z/0-9/下划线,长度 <=32。
+# Normalize the volume label: ISO9660 allows only uppercase A-Z/0-9/underscore, length <=32.
 $cleanVol = ($VolumeName.ToUpperInvariant() -replace '[^A-Z0-9_]', '_')
 if ($cleanVol.Length -gt 32) { $cleanVol = $cleanVol.Substring(0, 32) }
-if ($cleanVol -ne $VolumeName) { Write-Warn2 "卷标已规整为合法形式: '$VolumeName' -> '$cleanVol'" }
+if ($cleanVol -ne $VolumeName) { Write-Warn2 "Volume label normalized to a valid form: '$VolumeName' -> '$cleanVol'" }
 $VolumeName = $cleanVol
 
 $sizeMB = [math]::Round((Get-ChildItem -LiteralPath $SourceFolder -Recurse -File -Force -ErrorAction SilentlyContinue |
             Measure-Object -Property Length -Sum).Sum / 1MB, 1)
-Write-Host ("  源目录 : {0}" -f $SourceFolder)        -ForegroundColor Gray
-Write-Host ("  文件量 : 约 {0} MB"  -f $sizeMB)         -ForegroundColor Gray
-Write-Host ("  输出   : {0}" -f $IsoPath)              -ForegroundColor Gray
-Write-Host ("  卷标   : {0}" -f $VolumeName)           -ForegroundColor Gray
+Write-Host ("  Source : {0}" -f $SourceFolder)        -ForegroundColor Gray
+Write-Host ("  Size   : about {0} MB"  -f $sizeMB)    -ForegroundColor Gray
+Write-Host ("  Output : {0}" -f $IsoPath)              -ForegroundColor Gray
+Write-Host ("  Label  : {0}" -f $VolumeName)           -ForegroundColor Gray
 
-if (-not $PSCmdlet.ShouldProcess($IsoPath, "用 IMAPI2 把 '$SourceFolder' 打包为 ISO")) {
+if (-not $PSCmdlet.ShouldProcess($IsoPath, "Pack '$SourceFolder' into an ISO with IMAPI2")) {
     return
 }
 
 # ---------------------------------------------------------------------------
-# 1) 编译 IStream -> 文件 的 C# 助手(只编译一次)
-#    说明:CreateResultImage().ImageStream 是 COM IStream;PowerShell 无法直接遍历它,
-#    故用一段极小的 C# 把它按 BlockSize 块逐块读出并写入目标 .iso 文件。
+# 1) Compile the C# IStream -> file helper (compiled only once)
+#    Note: CreateResultImage().ImageStream is a COM IStream that PowerShell cannot iterate directly,
+#    so a tiny piece of C# reads it BlockSize at a time and writes it to the target .iso file.
 # ---------------------------------------------------------------------------
 if (-not ('CafeSec.IsoStreamWriter' -as [type])) {
     Add-Type -CompilerParameters (
@@ -157,14 +157,14 @@ using System.Runtime.InteropServices.ComTypes;
 
 namespace CafeSec {
     public static class IsoStreamWriter {
-        // 把 IMAPI2FS 结果镜像的 COM IStream 按块复制到磁盘上的 .iso 文件。
-        // stream      : result.ImageStream (拆箱为 ComTypes.IStream)
-        // blockSize   : result.BlockSize   (通常 2048 字节 / 扇区)
-        // totalBlocks : result.TotalBlocks (镜像总块数)
+        // Copies the COM IStream of the IMAPI2FS result image block by block into the .iso file on disk.
+        // stream      : result.ImageStream (unboxed as ComTypes.IStream)
+        // blockSize   : result.BlockSize   (usually 2048 bytes / sector)
+        // totalBlocks : result.TotalBlocks (total blocks in the image)
         public unsafe static void Create(string path, object stream, int blockSize, int totalBlocks) {
             if (stream == null) { throw new ArgumentNullException("stream"); }
             IStream comStream = stream as IStream;
-            if (comStream == null) { throw new InvalidCastException("传入对象不是 COM IStream。"); }
+            if (comStream == null) { throw new InvalidCastException("The object passed in is not a COM IStream."); }
 
             int bytesRead = 0;
             byte[] buffer  = new byte[blockSize];
@@ -173,7 +173,7 @@ namespace CafeSec {
             using (FileStream output = File.Open(path, FileMode.Create, FileAccess.Write, FileShare.None)) {
                 while (totalBlocks-- > 0) {
                     comStream.Read(buffer, blockSize, pRead);
-                    // 短读/零读保护:截断的流应中止,而不是把陈旧缓冲区当数据写出去(避免静默产生损坏 ISO)。
+                    // Short/zero-read guard: a truncated stream must abort rather than write a stale buffer out as data (avoids silently producing a corrupt ISO).
                     if (bytesRead == 0) { break; }
                     output.Write(buffer, 0, bytesRead);
                 }
@@ -186,66 +186,66 @@ namespace CafeSec {
 }
 
 # ---------------------------------------------------------------------------
-# 2) 用 IMAPI2FS 构建文件系统镜像
+# 2) Build the file-system image with IMAPI2FS
 # ---------------------------------------------------------------------------
 $fsi    = $null
 $result = $null
 try {
-    Write-Host "  正在初始化 IMAPI2FS.MsftFileSystemImage ..." -ForegroundColor Gray
+    Write-Host "  Initializing IMAPI2FS.MsftFileSystemImage ..." -ForegroundColor Gray
     $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
 
-    # 选择介质默认值:用 DISK(硬盘文件),不受物理光盘容量限制。
-    # 常量来自 IMAPI_MEDIA_PHYSICAL_TYPE:IMAPI_MEDIA_TYPE_DISK = 0xC = 12。
+    # Choose media defaults: DISK (a file on disk), so no physical disc capacity limit applies.
+    # The constant comes from IMAPI_MEDIA_PHYSICAL_TYPE: IMAPI_MEDIA_TYPE_DISK = 0xC = 12.
     $IMAPI_MEDIA_TYPE_DISK = 12
     $fsi.ChooseImageDefaultsForMediaType($IMAPI_MEDIA_TYPE_DISK)
 
-    # FreeMediaBlocks = 0:微软文档定义 0 = "无限块数",用以解除光盘容量上限,
-    # 从而可打包任意大小(>CD/DVD)的工具目录。必须在 ChooseImageDefaultsForMediaType 之后设置。
-    # (旧脚本常用 -1,但那是未文档化行为,个别 Windows 版本会误判为超大正数上限,故改用 0。)
-    try { $fsi.FreeMediaBlocks = 0 } catch { Write-Warn2 "无法设置 FreeMediaBlocks=0,沿用介质默认容量上限。" }
+    # FreeMediaBlocks = 0: Microsoft documents 0 as "unlimited blocks", which lifts the disc capacity limit
+    # so a tool directory of any size (>CD/DVD) can be packed. Must be set after ChooseImageDefaultsForMediaType.
+    # (Older scripts often used -1, but that is undocumented and some Windows versions misread it as a huge positive limit, so 0 is used.)
+    try { $fsi.FreeMediaBlocks = 0 } catch { Write-Warn2 "Could not set FreeMediaBlocks=0; keeping the media's default capacity limit." }
 
-    # 同时生成 ISO9660 + Joliet + UDF:
-    #   ISO9660(1) 兼容性;Joliet(2) 长文件名;UDF(4) 支持 >4GB 单文件与深目录。
-    # FsiFileSystems 位标志:ISO9660=1, Joliet=2, UDF=4 -> 7 = 全开。
+    # Generate ISO9660 + Joliet + UDF together:
+    #   ISO9660(1) for compatibility; Joliet(2) for long file names; UDF(4) for single files >4GB and deep directories.
+    # FsiFileSystems bit flags: ISO9660=1, Joliet=2, UDF=4 -> 7 = all on.
     try {
         $fsi.FileSystemsToCreate = 7
     } catch {
-        Write-Warn2 "无法设置 FileSystemsToCreate=7,回退为系统默认(通常 ISO9660+Joliet)。"
+        Write-Warn2 "Could not set FileSystemsToCreate=7; falling back to the system default (usually ISO9660+Joliet)."
     }
 
-    # 卷标(对 ISO9660 生效)。
+    # Volume label (applies to ISO9660).
     $fsi.VolumeName = $VolumeName
 
-    # 把源文件夹的【内容】挂到镜像根目录:
-    # AddTree(sourcePath, bIncludeBaseDirectory=$false) -> 仅放入目录内的项,不带最外层目录名。
-    Write-Host "  正在添加文件树(AddTree)..." -ForegroundColor Gray
+    # Put the [contents] of the source folder at the image root:
+    # AddTree(sourcePath, bIncludeBaseDirectory=$false) -> adds only the items inside the directory, not the outer directory name.
+    Write-Host "  Adding file tree (AddTree)..." -ForegroundColor Gray
     $fsi.Root.AddTree($SourceFolder, $false)
 
-    # 生成结果镜像(包含可被流式读出的 ImageStream)。
-    Write-Host "  正在生成结果镜像(CreateResultImage)..." -ForegroundColor Gray
+    # Produce the result image (with an ImageStream that can be read out as a stream).
+    Write-Host "  Producing result image (CreateResultImage)..." -ForegroundColor Gray
     $result = $fsi.CreateResultImage()
 
     $blockSize   = [int]$result.BlockSize
     $totalBlocks = [int]$result.TotalBlocks
-    if ($totalBlocks -le 0) { throw "结果镜像块数为 0,源目录可能没有可用文件。" }
+    if ($totalBlocks -le 0) { throw "The result image has 0 blocks; the source directory may have no usable files." }
 
     # ---------------------------------------------------------------------------
-    # 3) 把结果 IStream 写到 .iso 文件
+    # 3) Write the result IStream to the .iso file
     # ---------------------------------------------------------------------------
-    Write-Host ("  正在写出 ISO({0} 块 x {1} 字节)..." -f $totalBlocks, $blockSize) -ForegroundColor Gray
+    Write-Host ("  Writing ISO ({0} blocks x {1} bytes)..." -f $totalBlocks, $blockSize) -ForegroundColor Gray
     [CafeSec.IsoStreamWriter]::Create($IsoPath, $result.ImageStream, $blockSize, $totalBlocks)
 }
 catch {
-    Write-Fail "ISO 构建失败: $($_.Exception.Message)"
-    # 失败时清理可能产生的半成品文件,避免误挂载到 VM。
+    Write-Fail "ISO build failed: $($_.Exception.Message)"
+    # On failure, clean up any partial file so it is never mounted into a VM by mistake.
     if ($IsoPath -and (Test-Path -LiteralPath $IsoPath)) {
         Remove-Item -LiteralPath $IsoPath -Force -ErrorAction SilentlyContinue
-        Write-Warn2 "已删除不完整的输出文件: $IsoPath"
+        Write-Warn2 "Deleted the incomplete output file: $IsoPath"
     }
     throw
 }
 finally {
-    # 释放 COM 对象,避免句柄泄漏。
+    # Release the COM objects to avoid leaking handles.
     foreach ($obj in @($result, $fsi)) {
         if ($obj) {
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($obj) } catch { $null = $_ }
@@ -255,19 +255,19 @@ finally {
 }
 
 # ---------------------------------------------------------------------------
-# 4) 校验并收尾
+# 4) Verify and finish
 # ---------------------------------------------------------------------------
-if (-not (Test-Path -LiteralPath $IsoPath)) { throw "构建结束但未找到输出文件: $IsoPath" }
+if (-not (Test-Path -LiteralPath $IsoPath)) { throw "Build finished but the output file was not found: $IsoPath" }
 $out = Get-Item -LiteralPath $IsoPath
 if ($out.Length -le 0) {
     Remove-Item -LiteralPath $IsoPath -Force -ErrorAction SilentlyContinue
-    throw "输出 ISO 大小为 0,已删除。请检查源目录内容。"
+    throw "The output ISO is 0 bytes and was deleted. Check the contents of the source directory."
 }
 
-Write-Ok ("ISO 构建完成: {0}  ({1} MB)" -f $IsoPath, [math]::Round($out.Length / 1MB, 1))
+Write-Ok ("ISO built: {0}  ({1} MB)" -f $IsoPath, [math]::Round($out.Length / 1MB, 1))
 Write-Host ""
-Write-Host "下一步(Phase 2,断网后在【宿主】PowerShell 执行)——把它挂进气隙客户机:" -ForegroundColor Cyan
+Write-Host "Next (Phase 2, offline, in a PowerShell on the [host]): mount it into the air-gapped client:" -ForegroundColor Cyan
 Write-Host ("  Add-VMDvdDrive -VMName CSL-Client01 -Path '{0}'" -f $IsoPath) -ForegroundColor Gray
-Write-Host "  # VM 内出现只读光盘盘符,将工具拷到 C:\CafeSec\ 后安装。用完卸载光驱:" -ForegroundColor DarkGray
+Write-Host "  # A read-only disc drive appears inside the VM; copy the tools to C:\CafeSec\ and install them. Remove the DVD drive when done:" -ForegroundColor DarkGray
 Write-Host ("  # Get-VMDvdDrive -VMName CSL-Client01 | Where-Object Path -eq '{0}' | Remove-VMDvdDrive" -f $IsoPath) -ForegroundColor DarkGray
-Write-Host "提示:Linux 客户机(CSL-Wazuh)同样可挂载本 ISO;Windows 客户机也可改用 Copy-VMFile(见 docs\downloads.md)。" -ForegroundColor Gray
+Write-Host "Tip: the Linux guest (CSL-Wazuh) can mount this ISO too; Windows guests can also use Copy-VMFile instead (see docs\downloads.md)." -ForegroundColor Gray

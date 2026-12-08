@@ -44,7 +44,7 @@ if (-not $Stub -and -not $ReportPath) {
         Sort-Object Name -Descending | Select-Object -First 1
     if ($latest) { $ReportPath = $latest.FullName }
     else {
-        Write-Warn2 "未找到 rule-validation 报告;改为生成 stub。先跑 Invoke-RuleValidation.ps1 再重试以填充真实结果。"
+        Write-Warn2 "No rule-validation report found; generating a stub instead. Run Invoke-RuleValidation.ps1 first, then retry to fill in real results."
         $Stub = $true
     }
 }
@@ -163,6 +163,6 @@ if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Path 
 if ($PSCmdlet.ShouldProcess($OutputPath, 'write CVP evidence')) {
     [System.IO.File]::WriteAllText($OutputPath, $text, (New-Object System.Text.UTF8Encoding($false)))
     $mode = if ($Stub) { 'STUB' } else { "from $reportName" }
-    Write-Ok "已生成 CVP 证据 ($mode): $OutputPath"
-    if ($Stub) { Write-Host "跑 Invoke-RuleValidation.ps1 后重跑本脚本即可用真实结果填充。" -ForegroundColor Gray }
+    Write-Ok "CVP evidence generated ($mode): $OutputPath"
+    if ($Stub) { Write-Host "Run Invoke-RuleValidation.ps1, then rerun this script to fill in real results." -ForegroundColor Gray }
 }

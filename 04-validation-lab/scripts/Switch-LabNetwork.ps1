@@ -1,45 +1,45 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  在【两阶段搭建】之间安全地切换所有 CSL-* 虚拟机的网卡连接。
+  Safely switches the NIC connection of every CSL-* virtual machine between the phases of the [two-phase build].
 .DESCRIPTION
-  对应 docs\02-network-isolation.md 的两阶段模型:
+  Follows the two-phase model in docs\02-network-isolation.md:
 
-    阶段一 Provisioning(临时联网):把每台 CSL VM 的网卡接到一个临时
-        交换机(NAT/External,由你预先建好),用于装 OS / 打补丁 / 装防御工具 / 下载规则。
-    阶段二 Isolated(完全隔离):把每台 CSL VM 的网卡改接回 CafeSec-Isolated(Private),
-        之后才允许进行任何研究活动。
+    Phase one, Provisioning (temporarily online): attach each CSL VM's NIC to a temporary
+        switch (NAT/External, created by you beforehand) to install the OS, patch, install defensive tools, and download rules.
+    Phase two, Isolated (fully isolated): reattach each CSL VM's NIC to CafeSec-Isolated (Private);
+        only after that is any research allowed.
 
-  本脚本只动 config\lab.psd1 里列出的 CSL VM 的网卡的 SwitchName,
-  【不】创建、删除或修改任何交换机本身,【不】触碰任何非 CSL 虚拟机。
+  This script changes only the SwitchName of the NICs of the CSL VMs listed in config\lab.psd1.
+  It does [not] create, delete, or modify any switch itself, and does [not] touch any non-CSL virtual machine.
 
   -Phase Provisioning:
-      把每台 CSL VM 网卡接到 -ProvisioningSwitch 指定的临时交换机。
-      该交换机【必须事先存在】。若不存在,脚本只给出创建说明并中止——
-      【绝不】静默替你创建 External 交换机(那会桥接物理网卡、打破气隙)。
+      Attach each CSL VM's NIC to the temporary switch named by -ProvisioningSwitch.
+      That switch [must already exist]. If it does not, the script only prints how to create it and stops;
+      it [never] silently creates an External switch for you (that would bridge a physical NIC and break the air gap).
 
   -Phase Isolated:
-      把每台 CSL VM 网卡改接回 CafeSec-Isolated(读自配置 Network.SwitchName)。
-      完成后提醒你运行 04-Verify-Isolation.ps1 做宿主侧验证。
+      Reattach each CSL VM's NIC to CafeSec-Isolated (read from Network.SwitchName in the config).
+      When done, it reminds you to run 04-Verify-Isolation.ps1 for the host-side check.
 
-  幂等:已经接在目标交换机上的网卡会被跳过(报告"已就位"),可反复运行。
+  Idempotent: NICs already attached to the target switch are skipped (reported as "already in place"); safe to run repeatedly.
 .PARAMETER Phase
-  Provisioning = 临时联网阶段;Isolated = 完全隔离阶段。必填。
+  Provisioning = the temporarily online phase; Isolated = the fully isolated phase. Required.
 .PARAMETER ProvisioningSwitch
-  阶段一要接入的临时交换机名(你的 NAT/External 交换机)。
-  仅在 -Phase Provisioning 时使用;默认占位名 'CafeSec-Provisioning'。
+  Name of the temporary switch to attach in phase one (your NAT/External switch).
+  Used only with -Phase Provisioning; defaults to the placeholder name 'CafeSec-Provisioning'.
 .PARAMETER WhatIf
-  只打印将要执行的网卡切换动作,不实际改动。
+  Only print the NIC switch actions that would run; change nothing.
 .EXAMPLE
-  # 阶段一:接到你已建好的 NAT 交换机联网装东西
+  # Phase one: attach to the NAT switch you created, to go online and install things
   .\Switch-LabNetwork.ps1 -Phase Provisioning -ProvisioningSwitch 'CafeSec-NAT'
 .EXAMPLE
-  # 阶段二:全部切回隔离交换机,然后验证
+  # Phase two: switch everything back to the isolated switch, then verify
   .\Switch-LabNetwork.ps1 -Phase Isolated
   .\04-Verify-Isolation.ps1
 .NOTES
-  需要管理员。只读取 config\lab.psd1,沿用 lib\Common.ps1 的 Get-LabConfig 约定。
-  Connect-VMNetworkAdapter -SwitchName 用于把网卡改接到指定交换机(等同 README 阶段 E 的做法)。
+  Needs administrator. Reads only config\lab.psd1 and follows the Get-LabConfig convention of lib\Common.ps1.
+  Connect-VMNetworkAdapter -SwitchName reattaches a NIC to the given switch (same as phase E in the README).
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -47,7 +47,7 @@ param(
     [ValidateSet('Provisioning', 'Isolated')]
     [string]$Phase,
 
-    # 临时联网交换机名(你的 NAT/External);仅阶段一使用。
+    # Temporary online switch name (your NAT/External); used only in phase one.
     [string]$ProvisioningSwitch = 'CafeSec-Provisioning'
 )
 
@@ -57,65 +57,65 @@ $cfg = Get-LabConfig
 
 $isolatedSwitch = $cfg.Network.SwitchName   # 'CafeSec-Isolated'
 
-# ---- 解析本阶段的目标交换机(逻辑抽进 LabLogic\Resolve-PhaseSwitch,见 tests)----
+# ---- Resolve this phase's target switch (logic lives in LabLogic\Resolve-PhaseSwitch; see tests) ----
 $phaseInfo    = Resolve-PhaseSwitch -Phase $Phase -IsolatedSwitch $isolatedSwitch -ProvisioningSwitch $ProvisioningSwitch
 $targetSwitch = $phaseInfo.TargetSwitch
 
-Write-Step "阶段切换: -Phase $Phase  ->  目标交换机 '$targetSwitch'"
+Write-Step "Phase switch: -Phase $Phase  ->  target switch '$targetSwitch'"
 
 # =====================================================================
-# 1) 校验目标交换机存在(绝不静默创建 External 交换机)
+# 1) Check the target switch exists (never silently create an External switch)
 # =====================================================================
 $sw = Get-VMSwitch -Name $targetSwitch -ErrorAction SilentlyContinue
 if (-not $sw) {
     if ($Phase -eq 'Isolated') {
-        # 隔离交换机不存在 = 还没跑过 02;指向已有脚本即可,不在此处自行创建。
-        Write-Fail "隔离交换机 '$targetSwitch' 不存在。请先运行 02-New-IsolatedSwitch.ps1 创建 Private 交换机。"
+        # A missing isolated switch means 02 has not been run yet; point to the existing script instead of creating it here.
+        Write-Fail "Isolated switch '$targetSwitch' does not exist. Run 02-New-IsolatedSwitch.ps1 first to create the Private switch."
         return
     }
 
-    # 阶段一:临时交换机缺失 —— 只给说明,坚决不替用户建 External(避免误桥接物理网卡)。
-    Write-Fail "临时联网交换机 '$targetSwitch' 不存在。"
-    Write-Warn2 "出于隔离安全,本脚本【不会】替你自动创建 External/NAT 交换机(以免误桥接物理网卡、打破气隙)。"
+    # Phase one: the temporary switch is missing. Only explain; never create an External switch for the user (avoids bridging a physical NIC by mistake).
+    Write-Fail "Temporary online switch '$targetSwitch' does not exist."
+    Write-Warn2 "For isolation safety this script will [not] create an External/NAT switch for you (to avoid bridging a physical NIC by mistake and breaking the air gap)."
     Write-Host  ""
-    Write-Host  "请按需手动创建其中一种,再用 -ProvisioningSwitch 指定它重跑本脚本:" -ForegroundColor Gray
+    Write-Host  "Create one of these by hand as needed, then rerun this script with -ProvisioningSwitch pointing at it:" -ForegroundColor Gray
     Write-Host  ""
-    Write-Host  "  方案 A —— Internal + NAT(推荐:仅在装东西时临时联网,可控)" -ForegroundColor Gray
+    Write-Host  "  Option A: Internal + NAT (recommended: online only while installing, under your control)" -ForegroundColor Gray
     Write-Host  "    New-VMSwitch -Name '$targetSwitch' -SwitchType Internal" -ForegroundColor Gray
-    Write-Host  "    # 给宿主上的该 vNIC 配一个网关地址(示例网段 172.31.250.0/24,勿与隔离段 10.10.10.0/24 重叠):" -ForegroundColor Gray
+    Write-Host  "    # Give that host vNIC a gateway address (example subnet 172.31.250.0/24; must not overlap the isolated 10.10.10.0/24):" -ForegroundColor Gray
     Write-Host  "    New-NetIPAddress -IPAddress 172.31.250.1 -PrefixLength 24 -InterfaceAlias 'vEthernet ($targetSwitch)'" -ForegroundColor Gray
     Write-Host  "    New-NetNat -Name '${targetSwitch}-NAT' -InternalIPInterfaceAddressPrefix '172.31.250.0/24'" -ForegroundColor Gray
-    Write-Host  "    # VM 内手动配:IP 172.31.250.x / 掩码 24 / 网关 172.31.250.1 / DNS 你的上游(如 1.1.1.1)" -ForegroundColor Gray
+    Write-Host  "    # Inside the VM set by hand: IP 172.31.250.x / prefix 24 / gateway 172.31.250.1 / DNS your upstream (such as 1.1.1.1)" -ForegroundColor Gray
     Write-Host  ""
-    Write-Host  "  方案 B —— External(桥接物理网卡,最省事但暴露面最大;装完务必切回隔离)" -ForegroundColor Gray
-    Write-Host  "    Get-NetAdapter | ft Name,InterfaceDescription,Status   # 先确认要桥接的物理网卡名" -ForegroundColor Gray
-    Write-Host  "    New-VMSwitch -Name '$targetSwitch' -NetAdapterName '<你的物理网卡名>' -AllowManagementOS `$true" -ForegroundColor Gray
+    Write-Host  "  Option B: External (bridges a physical NIC; least effort but the largest exposure; switch back to isolated when done)" -ForegroundColor Gray
+    Write-Host  "    Get-NetAdapter | ft Name,InterfaceDescription,Status   # first confirm the name of the physical NIC to bridge" -ForegroundColor Gray
+    Write-Host  "    New-VMSwitch -Name '$targetSwitch' -NetAdapterName '<your physical NIC name>' -AllowManagementOS `$true" -ForegroundColor Gray
     Write-Host  ""
-    Write-Warn2 "提醒:临时交换机网段切勿与隔离网段 $($cfg.Network.Subnet) 重叠。装完所有东西后,务必立即:"
-    Write-Warn2 "  .\Switch-LabNetwork.ps1 -Phase Isolated   再   .\04-Verify-Isolation.ps1"
+    Write-Warn2 "Reminder: the temporary switch's subnet must not overlap the isolated subnet $($cfg.Network.Subnet). Once everything is installed, immediately run:"
+    Write-Warn2 "  .\Switch-LabNetwork.ps1 -Phase Isolated   then   .\04-Verify-Isolation.ps1"
     return
 }
 
-# 阶段一接入 External 时给出明确安全提示(已知会打破隔离,仅供临时联网)。
+# In phase one, give an explicit safety warning when attaching to an External switch (known to break isolation; temporary online use only).
 if ($Phase -eq 'Provisioning' -and $sw.SwitchType -eq 'External') {
-    Write-Warn2 "目标 '$targetSwitch' 是 External 交换机:此阶段 VM 将【能访问真实网络/外网】,仅用于装系统与工具。"
-    Write-Warn2 "完成后请立即切回隔离:  .\Switch-LabNetwork.ps1 -Phase Isolated"
+    Write-Warn2 "Target '$targetSwitch' is an External switch: in this phase the VMs [can reach the real network / internet]. Use it only to install the OS and tools."
+    Write-Warn2 "When done, switch back to isolated immediately:  .\Switch-LabNetwork.ps1 -Phase Isolated"
 }
 
-# 防呆:阶段一若有人把隔离交换机本身当临时交换机传进来,直接拦下。
+# Guard: in phase one, stop anyone passing the isolated switch itself as the temporary switch.
 if ($phaseInfo.ProvisioningEqualsIsolated) {
-    Write-Fail "你把隔离交换机 '$isolatedSwitch' 当成临时联网交换机了。隔离交换机无法联网,请指定真正的 NAT/External 交换机。"
+    Write-Fail "You passed the isolated switch '$isolatedSwitch' as the temporary online switch. The isolated switch cannot go online; specify a real NAT/External switch."
     return
 }
 
-Write-Ok "目标交换机 '$targetSwitch' 存在,类型 = $($sw.SwitchType)。"
+Write-Ok "Target switch '$targetSwitch' exists, type = $($sw.SwitchType)."
 
 # =====================================================================
-# 2) 逐台 CSL VM 切换网卡(只动配置清单里的 VM)
+# 2) Switch the NICs of each CSL VM (only VMs in the config inventory)
 # =====================================================================
-$switched = 0    # 实际改接的网卡数
-$already  = 0    # 已就位、跳过的网卡数
-$missing  = 0    # 配置里有但宿主上没有的 VM 数
+$switched = 0    # NICs actually reattached
+$already  = 0    # NICs already in place, skipped
+$missing  = 0    # VMs in the config but not on the host
 
 foreach ($vmDef in $cfg.VMs) {
     $vmName = $vmDef.Name
@@ -123,40 +123,40 @@ foreach ($vmDef in $cfg.VMs) {
 
     $vm = Get-VM -Name $vmName -ErrorAction SilentlyContinue
     if (-not $vm) {
-        Write-Warn2 "${vmName}: 宿主上尚未创建此 VM,跳过(先跑 03-New-LabVMs.ps1)。"
+        Write-Warn2 "${vmName}: this VM has not been created on the host yet; skipping (run 03-New-LabVMs.ps1 first)."
         $missing++
         continue
     }
 
     $adapters = @(Get-VMNetworkAdapter -VMName $vmName)
     if ($adapters.Count -eq 0) {
-        Write-Warn2 "${vmName}: 没有任何网卡,跳过。"
+        Write-Warn2 "${vmName}: has no NICs; skipping."
         continue
     }
 
     foreach ($a in $adapters) {
-        $current = if ([string]::IsNullOrEmpty($a.SwitchName)) { '<未连接>' } else { $a.SwitchName }
+        $current = if ([string]::IsNullOrEmpty($a.SwitchName)) { '<not connected>' } else { $a.SwitchName }
 
         if ($a.SwitchName -eq $targetSwitch) {
-            Write-Ok "$vmName / 网卡 '$($a.Name)': 已接在 '$targetSwitch',无需改动。"
+            Write-Ok "$vmName / NIC '$($a.Name)': already attached to '$targetSwitch'; no change needed."
             $already++
             continue
         }
 
-        if ($PSCmdlet.ShouldProcess("$vmName / 网卡 '$($a.Name)'", "从 '$current' 改接到 '$targetSwitch'")) {
-            # Connect-VMNetworkAdapter 会把网卡(无论原先连着哪个交换机或未连)直接接到目标交换机。
+        if ($PSCmdlet.ShouldProcess("$vmName / NIC '$($a.Name)'", "Reattach from '$current' to '$targetSwitch'")) {
+            # Connect-VMNetworkAdapter attaches the NIC straight to the target switch (whatever it was connected to before, or none).
             Connect-VMNetworkAdapter -VMNetworkAdapter $a -SwitchName $targetSwitch
-            Write-Ok "$vmName / 网卡 '$($a.Name)': '$current'  ->  '$targetSwitch'"
+            Write-Ok "$vmName / NIC '$($a.Name)': '$current'  ->  '$targetSwitch'"
             $switched++
         }
     }
 }
 
 # =====================================================================
-# 3) 汇总 + 当前连接状态一览
+# 3) Summary + current connection overview
 # =====================================================================
-Write-Step "切换汇总"
-Write-Host "  改接网卡: $switched   已就位: $already   未创建的 VM: $missing"
+Write-Step "Switch summary"
+Write-Host "  NICs reattached: $switched   Already in place: $already   VMs not created: $missing"
 
 Write-Host ""
 Get-VM | Where-Object Name -like 'CSL-*' | ForEach-Object {
@@ -164,20 +164,20 @@ Get-VM | Where-Object Name -like 'CSL-*' | ForEach-Object {
     Get-VMNetworkAdapter -VMName $vmName | Select-Object `
         @{n = 'VM'; e = { $vmName } }, `
         @{n = 'Adapter'; e = { $_.Name } }, `
-        @{n = 'Switch'; e = { if ([string]::IsNullOrEmpty($_.SwitchName)) { '<未连接>' } else { $_.SwitchName } } }, `
+        @{n = 'Switch'; e = { if ([string]::IsNullOrEmpty($_.SwitchName)) { '<not connected>' } else { $_.SwitchName } } }, `
         @{n = 'State'; e = { $_.Status } }
 } | Format-Table -AutoSize
 
 # =====================================================================
-# 4) 下一步提示
+# 4) Next-step hints
 # =====================================================================
 if ($Phase -eq 'Isolated') {
-    Write-Step "已进入【阶段二:完全隔离】"
-    Write-Warn2 "请立即运行宿主侧隔离验证:  .\04-Verify-Isolation.ps1"
-    Write-Host  "随后在各 Windows 客户机内运行 guest\Test-GuestIsolation.ps1 做客户机侧验证。" -ForegroundColor Gray
-    Write-Host  "宿主侧 + 客户机侧两边全 PASS 才算隔离合规,之后方可进行研究。" -ForegroundColor Gray
+    Write-Step "Now in [phase two: fully isolated]"
+    Write-Warn2 "Run the host-side isolation check now:  .\04-Verify-Isolation.ps1"
+    Write-Host  "Then run guest\Test-GuestIsolation.ps1 inside each Windows guest for the guest-side check." -ForegroundColor Gray
+    Write-Host  "Isolation is compliant only when both the host side and the guest side PASS; only then may research begin." -ForegroundColor Gray
 } else {
-    Write-Step "已进入【阶段一:临时联网(Provisioning)】"
-    Write-Host  "现在可在各 VM 内装系统/补丁/防御工具、下载规则(见 docs\downloads.md)。" -ForegroundColor Gray
-    Write-Warn2 "全部装好后【务必】切回隔离:  .\Switch-LabNetwork.ps1 -Phase Isolated"
+    Write-Step "Now in [phase one: temporarily online (Provisioning)]"
+    Write-Host  "You can now install the OS, patches, and defensive tools inside each VM, and download rules (see docs\downloads.md)." -ForegroundColor Gray
+    Write-Warn2 "Once everything is installed, you [must] switch back to isolated:  .\Switch-LabNetwork.ps1 -Phase Isolated"
 }
