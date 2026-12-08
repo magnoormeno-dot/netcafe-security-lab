@@ -21,9 +21,9 @@
 | Sysmon (Sysinternals) | Deep endpoint event logging | https://learn.microsoft.com/sysinternals/downloads/sysmon |
 | SwiftOnSecurity Sysmon config | Field-tested Sysmon baseline config (open source, MIT, no extra terms) | https://github.com/SwiftOnSecurity/sysmon-config — take `sysmonconfig-export.xml` |
 | Wazuh (manager + agent) | Open-source SIEM/XDR for central detection and alerting | https://wazuh.com ; Windows agent: https://documentation.wazuh.com/current/installation-guide/wazuh-agent/wazuh-agent-package-windows.html |
-| Sigma CLI | Converts generic detection rules → SIEM queries | https://github.com/SigmaHQ/sigma-cli (`pip install sigma-cli`) |
+| Sigma CLI | Converts generic detection rules → SIEM queries | https://github.com/SigmaHQ/sigma-cli (install the pinned stack with `pip install --require-hashes -r config/sigma-requirements.txt`; `Setup-RuleEngines.ps1` does this) |
 | Sigma rule repository (optional reference) | Community open-source detection rules | https://github.com/SigmaHQ/sigma |
-| YARA | File/memory signature matching | https://github.com/VirusTotal/yara/releases (take the Windows `yara-x.y.z-win64.zip`) |
+| YARA | File/memory signature matching | https://github.com/VirusTotal/yara/releases (take the Windows `yara-x.y.z-win64.zip` for the version pinned in `config/versions.psd1`) |
 | Python 3 | Runs sigma-cli | https://www.python.org/downloads/windows/ |
 
 > WEF (Windows Event Forwarding) is built into Windows; nothing to download.
