@@ -35,15 +35,17 @@
 
     Yara = @{
         Version   = '4.5.5'              # VirusTotal/yara win64 release used for the committed lab evidence
-        Sha256    = ''                   # yara-<ver>-win64.zip hash, filled after official download
+        Sha256    = '352396C8A3D9B31B157A4820ABD3B9347FC934A2314CDDA8A4F566A5570163E4'  # yara-4.5.5-2368-win64.zip (GitHub release asset digest)
         ExeSha256 = '1C45EB279D820ABA81FD41C22384428EBE44037CF5793BE4B52A9D3B3DF62B33'  # yara64.exe from that zip
         Source    = 'https://github.com/VirusTotal/yara/releases'
     }
 
     SigmaCli = @{
-        # Pin sigma-cli + the opensearch backend so rule conversion is stable.
-        Version = '3.0.2'                # pip install "sigma-cli==3.0.2"  (used for the committed lab evidence)
-        Backend = 'opensearch'           # sigma plugin install opensearch
+        # Pin sigma-cli + the opensearch backend so rule conversion is stable. The full stack
+        # (pySigma and both backends, with hashes) is locked in Requirements; keep Version in step with it.
+        Version = '3.0.2'                # sigma-cli used for the committed lab evidence
+        Backend = 'opensearch'           # pySigma-backend-opensearch, installed from Requirements
+        Requirements = 'config\sigma-requirements.txt'  # pip install --require-hashes -r <this>; used by CI and Setup-RuleEngines
         # Convert with: sigma convert -t opensearch_lucene -p ecs_windows --disable-pipeline-check <rule>
         Target  = 'opensearch_lucene'
         Source  = 'https://github.com/SigmaHQ/sigma-cli'

@@ -15,6 +15,7 @@ on:
       - '.github/workflows/validation-lab-lint.yml'
   # Weekly health sweep: re-runs lint + Pester + rule-validation so toolchain drift
   # (e.g. a sigma-cli backend rename, a YARA release change) is caught automatically.
+  # Only this run installs the newest Sigma/YARA; every other run uses the pinned versions.
   schedule:
     - cron: '17 6 * * 1'
   workflow_dispatch:
@@ -166,23 +167,49 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install sigma-cli + opensearch backend
+      # Pushes, pull requests, and manual runs use the pinned toolchain that produced the committed
+      # evidence (config/sigma-requirements.txt and the Yara entry in config/versions.psd1), so a
+      # red run means a rule or script broke, not that an upstream release moved.
+      # The weekly run takes the newest compatible Sigma stack and the latest YARA instead, so
+      # upstream drift shows up there before the pins are bumped.
+      - name: Install Sigma toolchain
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install sigma-cli
-          sigma plugin install opensearch
+          if ($env:GITHUB_EVENT_NAME -eq 'schedule') {
+            # Let pip pick the newest sigma-cli + OpenSearch backend that work together.
+            # 'sigma plugin install' fails instead when the backend lags behind pySigma.
+            python -m pip install --disable-pip-version-check sigma-cli pySigma-backend-opensearch
+          } else {
+            python -m pip install --disable-pip-version-check --require-hashes -r 04-validation-lab/config/sigma-requirements.txt
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Sigma toolchain install failed (exit $LASTEXITCODE)." }
+          python -m pip list --disable-pip-version-check | Select-String -Pattern 'sigma'
 
-      - name: Download YARA (VirusTotal/yara latest win64)
+      - name: Download YARA
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           $tools = '04-validation-lab/downloads/tools'
           New-Item -ItemType Directory -Force -Path $tools | Out-Null
-          $rel = Invoke-RestMethod 'https://api.github.com/repos/VirusTotal/yara/releases/latest' -Headers @{ 'User-Agent' = 'cafesec-lab-ci' }
-          $asset = $rel.assets | Where-Object { $_.name -like '*win64.zip' } | Select-Object -First 1
-          $zip = Join-Path $env:RUNNER_TEMP $asset.name
-          Invoke-WebRequest $asset.browser_download_url -OutFile $zip -Headers @{ 'User-Agent' = 'cafesec-lab-ci' }
-          Expand-Archive $zip -DestinationPath $tools -Force
+          $pin = (Import-PowerShellDataFile '04-validation-lab/config/versions.psd1').Yara
+          $drift = $env:GITHUB_EVENT_NAME -eq 'schedule'
+          $dl = Join-Path $env:RUNNER_TEMP 'yara'
+          # gh authenticates with the job token, so the shared runner IP's anonymous API limit does not apply.
+          if ($drift) {
+            gh release download --repo VirusTotal/yara --pattern '*win64.zip' --dir $dl
+          } else {
+            gh release download "v$($pin.Version)" --repo VirusTotal/yara --pattern '*win64.zip' --dir $dl
+          }
+          if ($LASTEXITCODE -ne 0) { throw "YARA download failed (exit $LASTEXITCODE)." }
+          $zip = Get-ChildItem $dl -Filter '*win64.zip' | Select-Object -First 1
+          if (-not $drift) {
+            $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
+            if ($hash -ne $pin.Sha256) { throw "$($zip.Name) SHA256 $hash does not match versions.psd1 ($($pin.Sha256))." }
+          }
+          Expand-Archive $zip.FullName -DestinationPath $tools -Force
+          if (-not $drift) {
+            $hash = (Get-FileHash "$tools/yara64.exe" -Algorithm SHA256).Hash
+            if ($hash -ne $pin.ExeSha256) { throw "yara64.exe SHA256 $hash does not match versions.psd1 ($($pin.ExeSha256))." }
+          }
           & "$tools/yara64.exe" --version
 
       - name: Validate detection rules and gate on any failure

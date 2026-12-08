@@ -24,33 +24,31 @@ New-Item -ItemType Directory -Force -Path $rulesSigma,$rulesYara,$tools | Out-Nu
 
 Write-Host "=== Sigma engine (sigma-cli) ===" -ForegroundColor Cyan
 if (Get-Command python -ErrorAction SilentlyContinue) {
-    # Temporarily online phase: install sigma-cli + the OpenSearch backend.
+    # Temporarily online phase: install sigma-cli + the OpenSearch backend from the hash-pinned lock
+    # config\sigma-requirements.txt, the same stack CI validates the rules with.
+    # 'sigma plugin install opensearch' is not used: it installs the newest backend and fails when that backend
+    # does not support the installed pySigma (pySigma 2.x vs. pySigma-backend-opensearch 2.0.3, 2026-12).
     # Important: there is no official 'wazuh' sigma backend; the Wazuh indexer/Dashboard is built on OpenSearch,
     # so the opensearch backend produces queries that work directly in the Wazuh Dashboard / OpenSearch.
+    $lock = Join-Path $root 'config\sigma-requirements.txt'
     python -m pip install --upgrade pip
-    python -m pip install sigma-cli
-    # sigma is a pip-installed console script; if its Scripts directory is not on PATH yet, calling it throws CommandNotFound,
-    # and $LASTEXITCODE keeps the previous command's (pip's) 0, falsely reporting success. So resolve the command first, reset to zero explicitly, then check only the exit code.
-    # Note: 'sigma plugin install' runs pip underneath, which writes progress to stderr and flips $? to $false,
-    # so success [cannot] be judged by $? (a successful backend install would be misreported as WARN); trust only $LASTEXITCODE.
+    # pip writes progress to stderr, which flips $? to $false even on success, so trust only $LASTEXITCODE.
     # Consistent with the same fix in Invoke-RuleValidation.ps1.
+    $global:LASTEXITCODE = 0
+    python -m pip install --require-hashes -r $lock
+    $pipOk = ($LASTEXITCODE -eq 0)
+    # sigma is a pip-installed console script; if its Scripts directory is not on PATH yet, calling it throws CommandNotFound.
     $sigmaCmd = Get-Command sigma -ErrorAction SilentlyContinue
-    if ($sigmaCmd) {
-        $global:LASTEXITCODE = 0
-        & $sigmaCmd plugin install opensearch
-        $ok = ($LASTEXITCODE -eq 0)
+    if (-not $pipOk) {
+        Write-Host "[WARN] pip could not install the pinned Sigma toolchain from $lock (possibly offline right now). Retry during the temporarily online phase." -ForegroundColor Yellow
+    } elseif (-not $sigmaCmd) {
+        Write-Host "[WARN] sigma was not found on PATH after installing (the Python Scripts directory may not be on PATH). Reopen PowerShell or add that directory to PATH." -ForegroundColor Yellow
     } else {
-        Write-Host "[WARN] sigma was not found on PATH after installing (the Python Scripts directory may not be on PATH). Reopen PowerShell or add that directory to PATH, then retry: sigma plugin install opensearch" -ForegroundColor Yellow
-        $ok = $false
-    }
-    if ($ok) {
-        Write-Host "[ OK ] sigma-cli + opensearch backend installed. Example conversions:" -ForegroundColor Green
+        Write-Host "[ OK ] sigma-cli + opensearch backend installed (pinned). Example conversions:" -ForegroundColor Green
         Write-Host "  # Generate a Lucene query (usable in the Wazuh Dashboard / OpenSearch):" -ForegroundColor Gray
         Write-Host "  sigma convert -t opensearch_lucene -p ecs_windows --disable-pipeline-check $rulesSigma\your_rule.yml" -ForegroundColor Gray
         Write-Host "  # Generate OpenSearch alerting monitor rule JSON:" -ForegroundColor Gray
         Write-Host "  sigma convert -t opensearch_lucene -f monitor_rule -p ecs_windows --disable-pipeline-check $rulesSigma\your_rule.yml" -ForegroundColor Gray
-    } else {
-        Write-Host "[WARN] The sigma opensearch backend did not install (possibly offline right now, or sigma is not on PATH). Retry during the temporarily online phase: sigma plugin install opensearch" -ForegroundColor Yellow
     }
 } else {
     Write-Host "[WARN] python not detected. Install Python 3 first, then rerun; or install the sigma-cli wheel offline." -ForegroundColor Yellow
